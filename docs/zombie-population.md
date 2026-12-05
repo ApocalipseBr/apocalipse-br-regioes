@@ -1,9 +1,9 @@
 # Zombie population additions (42.18)
 
 `media/lua/server/RegionManager_Population.lua` is a separate server module.
-It adds zombies toward an explicit target only after the entire region's chunk
-footprint is recently verified as loaded. It never requests chunk loading and
-does not depend on client messages. Only the latest version was changed.
+It adds zombies toward an explicit regional target scaled by loaded chunk
+coverage. The server measures coverage and checks walking routes without
+requesting chunk loads.
 
 ## Configure a region
 
@@ -23,7 +23,6 @@ Add these properties to a region's `customProperties` in
   "categories": ["DEADZONE"],
   "customProperties": {
     "zombiePopulationTarget": 60,
-    "zombiePopulationMaxDensity": 1,
     "zombiePopulationBudget": 120,
     "zombiePopulationInterval": 10,
     "zombieRespawn": true
@@ -33,7 +32,7 @@ Add these properties to a region's `customProperties` in
 
 This is one element of the existing regions file, not a replacement for its
 outer structure. Use the existing region reload/admin workflow after editing.
-The map picker's Zombie population control section edits count, maximum density,
+The map picker's Zombie population control section edits count,
 lifetime allowance, addition interval and replenishment. Blank numeric fields
 remove the explicit override and inherit category/module defaults. Count and
 allowance must be whole numbers; invalid values prevent submission.
@@ -41,15 +40,16 @@ allowance must be whole numbers; invalid values prevent submission.
 | Property | Meaning/default |
 | --- | --- |
 | `zombiePopulationTarget` | Positive count enables this module for a region; absent means no population additions |
-| `zombiePopulationMaxDensity` | Maximum living zombies per 10×10 block on `region.z`. Defaults to 1, accepts 0–10, rounds positive fractions up, and disables additions at 0 |
 | `zombiePopulationBudget` | Total successful additions allowed for the region ID across unloads and server restarts, capped at 5000. Defaults to the region target |
 | `zombiePopulationInterval` | Minimum real seconds between additions in that region; default 30, minimum 1 |
 | `zombieRespawn` | True permits repeated top-ups within the remaining budget; otherwise the encounter permanently stops once its target is observed or that many zombies have been added |
 
-The region target is capped at 500. The example has a target of **60** and
-permits at most one addition to any block while that block is empty. Blocks
-start at the region's minimum X and Y and are clipped at the far edges. Counts
-include living real zombies from all sources inside the region on that floor.
+The region target is capped at 500. Each coverage pass computes
+`floor(target × covered tiles ÷ region tiles)`. A target of 10 with half the
+region covered allows up to five living zombies on the configured floor.
+Coverage includes the in-bounds tiles of loaded chunks connected to at least
+one nearby player through adjacent loaded chunks. Walking validation checks
+each proposed spawn separately. Saved density fields have no effect.
 
 No existing example region is automatically opted in. Setting
 `RegionManager.Config.Population.Enabled=false` disables this module globally.
@@ -63,16 +63,13 @@ replaces the registered table and cancels all old queued work. Jobs use server
 players, server chunk lookups and server zombie objects; no client can enable
 spawning by claiming a region is loaded.
 
-Initial activation selects a living nearby player within two floors, checks all
-overlapping chunks in batches and waits three real seconds. An incremental scan
-then walks the region's chunk footprint, checks chunks are loaded and visits
-only in-bounds squares on the configured floor. Living `IsoZombie` objects from
-`IsoGridSquare:getMovingObjects()` enter a region-owned reference set: a dense
-array plus a reference-to-entry lookup. Repeated observations of the same object
-do not increase the count. Placement can begin during the initial scan as long
-as the count observed so far is below the target. The initial scan keeps its
-cursor across placement attempts and player departures, and visits the entire
-region while its chunks remain loaded. The global zombie list is never accessed.
+A living nearby player within two floors activates the initial scan. The first
+addition becomes eligible 30 real seconds after that scan starts. Each
+coverage pass starts from nearby players' chunks and visits neighboring loaded
+chunks in batches. Each census pass visits squares from a completed coverage
+pass and skips chunks that have unloaded since. Living zombies on the region's
+floor enter a reference set that deduplicates repeated observations. Placement
+can start while the census is still running.
 
 Once initialized, bookkeeping continues independently of spawn attempts,
 intervals, target completion and lifetime allowance. Maintenance alternates with
@@ -92,13 +89,11 @@ the bounds/floor, detached objects and changed online-ID/outfit incarnations.
 Pruning checks the current square against the live cell without calling
 `getMovingObjectIndex()`, which performs a linear square-list search in Java.
 
-A missing chunk detected by the watcher, tile scanner or final spawn-location
-check clears the entire regional reference set, cancels placement and requires
-initialization again. Detection is incremental, not instantaneous: its delay
-depends on region size and the number of scheduled regions. Clearing a set is
-constant-time; the reverse death-membership index uses weak zombie and region
-keys so discarded sets are not retained. Reference sets are runtime-only and
-are also discarded on region reload, module disable or server restart.
+Streaming updates the covered target on subsequent passes. A missing chunk
+skips that part of the scan or rejects the candidate at placement. Background
+pruning removes stale references. Partial coverage alone cannot complete a
+one-shot encounter. Region reload, module disable and server restart clear the
+runtime sets.
 
 The player anchor is revalidated during activation and placement. Departure
 cancels the active placement attempt, and another player can become the anchor
@@ -135,9 +130,6 @@ or old zombie-list contents.
 - Overlapping controlled regions choose the lexicographically smallest region
   ID as owner of a spawn location. Counts still include all zombies in each
   region. This avoids duplicate additions at shared coordinates.
-- Scan the candidate's 10×10 block directly before the final player-distance
-  check. A full block rejects the candidate even if the region census has not
-  reached it yet. If another region places a zombie during this check, repeat it.
 
 Reachability search is limited to 1024 admitted nodes, with at most
 16 coordinate attempts per cycle. Failure to prove reachability defers spawning.
@@ -158,8 +150,7 @@ rebuilds formerly-water terrain, explicitly call the server-side
 
 ## Work budgets and freshness
 
-Global settings live in `RegionManager.Config.Population`. The initial scan and
-candidate block scan each visit at most `CensusSquaresPerStep=32` squares and
+Global settings live in `RegionManager.Config.Population`. The initial scan visits at most `CensusSquaresPerStep=32` squares and
 read at most
 `CensusObjectsPerStep=64` moving objects per scheduled step, also bounded by
 `ChunkProbesPerStep=8`. A resumed crowded square uses another square visit;
@@ -192,8 +183,8 @@ one-second spacing between spawn requests, in addition to the region interval.
 Successful result-list sizes are charged to the persisted allowance.
 
 Coverage, scanning, search and placement have no elapsed-time expiry. Work can
-span as many ticks as needed under the fixed operation budgets. The three-second
-initial settling delay, retry delay, region addition interval and global spawn
+span as many ticks as needed under the fixed operation budgets. The 30-second
+first-addition delay, retry delay, region addition interval and global spawn
 spacing remain pacing controls. Search restarts when its player anchor changes
 tile, and player-safety scanning restarts when the player-list size changes.
 Chunk watching continues during placement; there is no full-region coverage
@@ -211,7 +202,7 @@ target. Large regions take longer to refresh without increasing per-tick work. A
 region that becomes over target through vanilla population materialization,
 immigration or other mods is left alone and receives no further additions.
 No loaded surplus or unloaded native records are deleted. Consequently the
-count/density limits govern this module's observed decision to add; they cannot
+observed count and allowance govern this module's observed decision to add; they cannot
 guarantee an absolute population ceiling against other game systems.
 
 ## Persistence and diagnostics
@@ -229,7 +220,8 @@ Server-side diagnostics:
 ```lua
 local status = RegionManager.Population.GetStatus("population_example")
 -- phase, reason, target, issued, budget, observed, cachedWaterTiles,
--- searchNodes, expandedNodes, censusTiles, censusElapsedMs, ready,
+-- loadedTarget, loadedTiles, scanStarted, censusTiles, censusElapsedMs, ready,
+-- searchNodes, expandedNodes,
 -- maintenancePhase (1=coverage, 2=prune, 3=tiles); nil for an unmanaged region.
 -- observed is the current reference-array length, not a partial-pass count.
 ```
@@ -242,8 +234,7 @@ including tracked/target, finished tiles and elapsed milliseconds. Repeated paus
 reasons are suppressed until the reason changes or initialization restarts.
 Population logs are server-side;
 map-form and PvP diagnostics are client-side.
-Missing coverage reports `missing chunk`; a changed final walking anchor reports
-`walking anchor expired`. There are no scan/coverage timeout pause reasons.
+A changed final walking anchor reports `walking anchor expired`. There are no scan/coverage timeout pause reasons.
 The scanner retains no square or object-list references. The runtime member
 array deliberately retains zombie references until removal or invalidation;
 scalar diagnostics never expose those objects.
@@ -251,7 +242,7 @@ scalar diagnostics never expose those objects.
 ## Validation
 
 `tests/population_spec.cjs` exercises partial/full coverage, reactivation,
-departure during work, density/count limits, rolling coverage,
+departure during work, proportional targets, the 30-second gate, rolling coverage,
 budgets across module reload, one-shot encounters, overlaps, water, occupancy,
 missing floors, vehicles, collision, safehouses, other players, and per-tick work
 limits. It also exercises pathable door/window/fence edges, north/west stair

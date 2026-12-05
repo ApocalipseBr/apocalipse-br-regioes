@@ -1,6 +1,6 @@
 -- ============================================================================
 -- File: media/lua/client/RegionManager_MapPicker.lua
--- Admin region editor with an embedded map and scrollable properties sidebar
+-- Region browser and admin editor sharing one embedded world map
 -- ============================================================================
 if not isClient() then
     return
@@ -15,6 +15,7 @@ require "ISUI/ISLabel"
 require "ISUI/ISTextEntryBox"
 require "ISUI/ISComboBox"
 require "ISUI/ISScrollBar"
+require "ISUI/ISScrollingListBox"
 
 RegionManager.MapPicker = RegionManager.MapPicker or {}
 
@@ -35,7 +36,6 @@ end
 
 local populationFields = {
     {key="zombiePopulationTarget", label="PopulationTarget", min=0, max=500, integer=true},
-    {key="zombiePopulationMaxDensity", label="PopulationDensity", min=0, max=10},
     {key="zombiePopulationBudget", label="PopulationBudget", min=0, max=5000, integer=true},
     {key="zombiePopulationInterval", label="PopulationInterval", min=1, max=86400}
 }
@@ -85,7 +85,7 @@ function ISRegionMapWidget:instantiate()
 end
 
 function ISRegionMapWidget:onMouseDown(x, y)
-    if self.picker.drawingDrag then
+    if self.picker.drawingDrag and not self.picker.pending then
         self.picker.savedPoint1 = self.picker.point1
         self.picker.savedPoint2 = self.picker.point2
         self.picker.point1 = {x = toInt(self.mapAPI:uiToWorldX(x, y)), y = toInt(self.mapAPI:uiToWorldY(x, y))}
@@ -154,6 +154,7 @@ function ISRegionMapWidget:onRightMouseDown(x, y)
 end
 
 function ISRegionMapWidget:onRightMouseUp(x, y)
+    if self.picker.browsing or self.picker.pending then return true end
     if self.picker.drawingDrag then
         if self.drawing then
             self.picker.point1, self.picker.point2 = self.picker.savedPoint1, self.picker.savedPoint2
@@ -163,7 +164,7 @@ function ISRegionMapWidget:onRightMouseUp(x, y)
         self.picker:updateSelection()
         return true
     end
-    local player = getPlayer()
+    local player = self.picker.player or getPlayer()
     if not player then return true end
     local point = {x = toInt(self.mapAPI:uiToWorldX(x, y)), y = toInt(self.mapAPI:uiToWorldY(x, y))}
     local context = ISContextMenu.get(player:getPlayerNum(), self:getAbsoluteX() + x, self:getAbsoluteY() + y)
@@ -192,26 +193,18 @@ function ISRegionMapPicker:createChildren()
     ISPanel.createChildren(self)
 
     local pad = 10
-    local btnWid = 120
-    local btnHgt = math.max(25, FONT_HGT_SMALL + 6)
-    local fieldHgt = math.max(22, FONT_HGT_SMALL + 6)
+    self.sidebarWidth = math.floor(self.width * 0.38)
+    self.buttonHeight = math.max(25, FONT_HGT_SMALL + 6)
+    self.buttonY = self.height - self.buttonHeight - pad
+    self.mapX, self.mapY = self.sidebarWidth + pad * 2, pad + FONT_HGT_MEDIUM + pad
+    self.mapW = self.width - self.sidebarWidth - pad * 3
+    self.mapH = self.buttonY - self.mapY - FONT_HGT_SMALL * 2 - pad * 2
 
-    -- Title
-    local panelTitle = T("Title")
-    if self.isEditMode then
-        panelTitle = T("EditTitle")
-    end
-    self.titleLabel = ISLabel:new(pad, pad, FONT_HGT_MEDIUM, panelTitle, 1, 1, 1, 1, UIFont.Medium, true)
+    self.titleLabel = ISLabel:new(pad, pad, FONT_HGT_MEDIUM, getText("UI_Regions_Panel"),
+        1, 1, 1, 1, UIFont.Medium, true)
     self.titleLabel:initialise()
     self:addChild(self.titleLabel)
 
-    -- ========== Map area ==========
-    local mapY = pad + FONT_HGT_MEDIUM + pad
-    local btnY = self.height - btnHgt - pad
-    local formW = math.floor(self.width * 0.38)
-    local mapHeight = btnY - mapY - FONT_HGT_SMALL * 2 - pad * 2
-    self.mapX, self.mapY = pad, mapY
-    self.mapW, self.mapH = self.width - formW - pad * 3, mapHeight
     self.mapWidget = ISRegionMapWidget:new(self.mapX, self.mapY, self.mapW, self.mapH, self)
     self.mapWidget:initialise()
     self.mapWidget:instantiate()
@@ -227,21 +220,116 @@ function ISRegionMapPicker:createChildren()
     api:setBoolean("HideUnvisited", false)
     api:setBoolean("ClampBaseZoomToPoint5", false)
 
-    -- ========== Status bar ==========
-    local statusY = mapY + mapHeight + 4
-    self.statusLabel = ISLabel:new(pad, statusY, FONT_HGT_SMALL, T("StatusPickFirst"), 1, 1, 0.5, 1, UIFont.Small, true)
+    local statusY = self.mapY + self.mapH + 4
+    self.statusLabel = ISLabel:new(self.mapX, statusY, FONT_HGT_SMALL, "", 1, 1, 0.5, 1, UIFont.Small, true)
     self.statusLabel:initialise()
     self:addChild(self.statusLabel)
-
-    self.coordLabel = ISLabel:new(pad, statusY + FONT_HGT_SMALL + 2, FONT_HGT_SMALL, T("CoordNone"), 0.7, 0.7, 0.7, 1,
-        UIFont.Small, true)
+    self.coordLabel = ISLabel:new(self.mapX, statusY + FONT_HGT_SMALL + 2, FONT_HGT_SMALL, T("CoordNone"),
+        0.7, 0.7, 0.7, 1, UIFont.Small, true)
     self.coordLabel:initialise()
     self:addChild(self.coordLabel)
 
-    -- ========== Action buttons ==========
-    -- ========== Scrollable form fields ==========
-    local formY = mapY
+    self.regionList = ISScrollingListBox:new(pad, self.mapY, self.sidebarWidth, self.buttonY - self.mapY - pad)
+    self.regionList:initialise()
+    self.regionList:instantiate()
+    self.regionList.drawBorder = true
+    self.regionList:setOnMouseDownFunction(self, ISRegionMapPicker.onSelectRegion)
+    self:addChild(self.regionList)
+
+    self.closeBtn = self:addAction(self.width - 130, 120, getText("UI_Region_Manager_Close"), self.close)
+    if self.player:getAccessLevel() == "admin" then
+        local width = math.floor((self.sidebarWidth - pad) / 2)
+        self.newBtn = self:addAction(pad, width, getText("UI_Region_Manager_New_Region"), function(panel) panel:beginEdit() end)
+        self.editBtn = self:addAction(pad * 2 + width, width, getText("UI_Region_Manager_Edit_Region"), function(panel)
+            local item = panel.regionList.items[panel.regionList.selected]
+            if item then panel:beginEdit(item.item) end
+        end)
+    end
+    self:showBrowser()
+    self:resetMapViewToFit()
+    api:setZoom(17)
+    api:centerOn(self.player:getX(), self.player:getY())
+end
+
+function ISRegionMapPicker:addAction(x, width, title, callback)
+    local button = ISButton:new(x, self.buttonY, width, self.buttonHeight, title, self, callback)
+    button:initialise()
+    button:instantiate()
+    self:addChild(button)
+    return button
+end
+
+function ISRegionMapPicker:populateList()
+    self.regionList:clear()
+    local zones = RegionManager.Client and RegionManager.Client.zoneData or {}
+    local regions = {}
+    for _, zone in ipairs(zones) do
+        local b = zone.bounds
+        if b and not zone.isAutoGenerated then
+            regions[#regions+1] = {id=zone.id, name=zone.name, x1=b.minX, y1=b.minY, x2=b.maxX, y2=b.maxY,
+                z=zone.z or 0, enabled=zone.enabled ~= false, categories=zone.categories or {},
+                customProperties=zone.customProperties or {}}
+        end
+    end
+    table.sort(regions, function(a,b)
+        local nameA, nameB = a.name or a.id, b.name or b.id
+        if nameA == nameB then return a.id < b.id end
+        return nameA < nameB
+    end)
+    self.regionList.selected = 0
+    for _, region in ipairs(regions) do
+        self.regionList:addItem(region.name or region.id, region)
+        if region.id == self.selectedRegionId then self.regionList.selected = #self.regionList.items end
+    end
+    if self.editBtn then self.editBtn:setEnable(self.regionList.selected > 0) end
+end
+
+function ISRegionMapPicker:onSelectRegion(region)
+    self.selectedRegionId = region.id
+    self.mapWidget.mapAPI:centerOn((region.x1 + region.x2 + 1)/2, (region.y1 + region.y2 + 1)/2)
+    if self.editBtn then self.editBtn:setEnable(true) end
+end
+
+function ISRegionMapPicker:setBrowserVisible(visible)
+    self.browsing = visible
+    self.regionList:setVisible(visible)
+    self.closeBtn:setVisible(visible)
+    if self.newBtn then self.newBtn:setVisible(visible) end
+    if self.editBtn then self.editBtn:setVisible(visible) end
+    self.statusLabel:setVisible(not visible)
+    self.mapX = visible and self.sidebarWidth + 20 or 10
+    self.mapWidget:setX(self.mapX)
+    self.statusLabel:setX(self.mapX)
+    self.coordLabel:setX(self.mapX)
+end
+
+function ISRegionMapPicker:showBrowser()
+    for _, child in ipairs(self.editControls or {}) do self:removeChild(child) end
+    self.editControls, self.formPanel = nil, nil
+    self.point1, self.point2, self.savedPoint1, self.savedPoint2 = nil, nil, nil, nil
+    self.editRegion, self.editOriginalId, self.isEditMode, self.drawingDrag = nil, nil, false, false
+    self.mapWidget.drawing, self.mapWidget.dragging, self.mapWidget.dragMoved = false, false, false
+    self.titleLabel:setName(getText("UI_Regions_Panel"))
+    self.coordLabel:setName(T("CoordNone"))
+    self:setBrowserVisible(true)
+    self:populateList()
+end
+
+function ISRegionMapPicker:beginEdit(region)
+    if not self.browsing or self.player:getAccessLevel() ~= "admin" then return end
+    self.editRegion = region
+    self.isEditMode = region ~= nil
+    self.editOriginalId = region and region.id
+    self:setBrowserVisible(false)
+    self.titleLabel:setName(T(self.isEditMode and "EditTitle" or "Title"))
+    self:createForm()
+end
+
+function ISRegionMapPicker:createForm()
+    local pad = 10
+    local btnY, formY, formW = self.buttonY, self.mapY, self.sidebarWidth
     local formH = btnY - formY - pad
+    local fieldHgt = math.max(22, FONT_HGT_SMALL + 6)
     self.formPanel = ISRegionMapFormPanel:new(self.mapX + self.mapW + pad, formY, formW, formH)
     self.formPanel:initialise()
     self.formPanel:instantiate()
@@ -394,66 +482,17 @@ function ISRegionMapPicker:createChildren()
     self.formPanel:setScrollHeight(rowY + formPad)
     self.formPanel:updateScrollbars()
 
-    self.resetBtn = ISButton:new(pad, btnY, btnWid, btnHgt, T("BtnDraw"), self, ISRegionMapPicker.onReset)
-    self.resetBtn:initialise()
-    self.resetBtn:instantiate()
-    self.resetBtn.borderColor = {
-        r = 1,
-        g = 1,
-        b = 1,
-        a = 0.4
-    }
-    self:addChild(self.resetBtn)
-
-    local submitText = self.isEditMode and T("BtnSave") or T("BtnSubmit")
-    self.submitBtn =
-        ISButton:new(pad + btnWid + pad, btnY, btnWid, btnHgt, submitText, self, ISRegionMapPicker.onSubmit)
-    self.submitBtn:initialise()
-    self.submitBtn:instantiate()
-    self.submitBtn.borderColor = {
-        r = 0.3,
-        g = 1,
-        b = 0.3,
-        a = 0.6
-    }
-    self:addChild(self.submitBtn)
-
-    self.cancelBtn = ISButton:new(self.width - btnWid - pad, btnY, btnWid, btnHgt, T("BtnCancel"), self,
-        ISRegionMapPicker.onCancel)
-    self.cancelBtn:initialise()
-    self.cancelBtn:instantiate()
-    self.cancelBtn.borderColor = {
-        r = 1,
-        g = 0.3,
-        b = 0.3,
-        a = 0.6
-    }
-    self:addChild(self.cancelBtn)
-
-    self.backBtn = ISButton:new(self.width - (btnWid + pad) * 2, btnY, btnWid, btnHgt, T("BtnBack"), self,
-        ISRegionMapPicker.onBack)
-    self.backBtn:initialise()
-    self.backBtn:instantiate()
-    self.backBtn.borderColor = {
-        r = 1,
-        g = 0.7,
-        b = 0.1,
-        a = 0.7
-    }
-    self:addChild(self.backBtn)
-
+    local buttonWidth = math.min(120, math.floor((self.width - pad * 5) / 4))
+    self.resetBtn = self:addAction(pad, buttonWidth, T("BtnDraw"), self.onReset)
+    self.submitBtn = self:addAction(pad * 2 + buttonWidth, buttonWidth,
+        T(self.isEditMode and "BtnSave" or "BtnSubmit"), self.onSubmit)
+    self.cancelBtn = self:addAction(self.width - buttonWidth - pad, buttonWidth, T("BtnBack"), self.onCancel)
+    self.editControls = {self.formPanel, self.resetBtn, self.submitBtn, self.cancelBtn}
     if self.isEditMode then
-        self.deleteBtn = ISButton:new(self.width - (btnWid + pad) * 3, btnY, btnWid, btnHgt, T("BtnDelete"), self,
-            ISRegionMapPicker.onDelete)
-        self.deleteBtn:initialise()
-        self.deleteBtn:instantiate()
-        self.deleteBtn.borderColor = {
-            r = 1,
-            g = 0.2,
-            b = 0.2,
-            a = 0.8
-        }
-        self:addChild(self.deleteBtn)
+        self.deleteBtn = self:addAction(self.width - (buttonWidth + pad) * 2, buttonWidth, T("BtnDelete"), self.onDelete)
+        self.editControls[#self.editControls+1] = self.deleteBtn
+    else
+        self.deleteBtn = nil
     end
 
     -- ========== Initialize state ==========
@@ -497,12 +536,10 @@ function ISRegionMapPicker:createChildren()
         self.messageEntry:setText(props.message or "")
     end
 
-    -- Fit map bounds to the viewport on open so users start with a usable view.
-    self:resetMapViewToFit()
     self.drawingDrag = not self.isEditMode
     self:updateSelection()
     if self.point1 and self.point2 then
-        api:centerOn((self.point1.x + self.point2.x) / 2, (self.point1.y + self.point2.y) / 2)
+        self:onSelectRegion(self.editRegion)
     end
 end
 
@@ -594,8 +631,8 @@ function ISRegionMapPicker:renderMapOverlay()
             local b = zone.bounds
             local uiX1 = api:worldToUIX(b.minX, b.minY) + self.mapX
             local uiY1 = api:worldToUIY(b.minX, b.minY) + self.mapY
-            local uiX2 = api:worldToUIX(b.maxX, b.maxY) + self.mapX
-            local uiY2 = api:worldToUIY(b.maxX, b.maxY) + self.mapY
+            local uiX2 = api:worldToUIX(b.maxX + 1, b.maxY + 1) + self.mapX
+            local uiY2 = api:worldToUIY(b.maxX + 1, b.maxY + 1) + self.mapY
 
             local rx = math.min(uiX1, uiX2)
             local ry = math.min(uiY1, uiY2)
@@ -607,8 +644,9 @@ function ISRegionMapPicker:renderMapOverlay()
                 g = 0.5,
                 b = 0.5
             }
-            self:drawMapClippedRect(rx, ry, rw, rh, 0.15, c.r, c.g, c.b)
-            self:drawMapClippedRectBorder(rx, ry, rw, rh, 0.6, c.r, c.g, c.b)
+            local selected = self.browsing and zone.id == self.selectedRegionId
+            self:drawMapClippedRect(rx, ry, rw, rh, selected and 0.28 or 0.15, c.r, c.g, c.b)
+            self:drawMapClippedRectBorder(rx, ry, rw, rh, selected and 1 or 0.6, c.r, c.g, c.b)
         end
     end
 
@@ -673,6 +711,10 @@ function ISRegionMapPicker:renderMapOverlay()
             self:drawMapClippedRectBorder(rx, ry, rw, rh, 0.5, 1, 1, 0)
         end
     end
+
+    local px = api:worldToUIX(self.player:getX(), self.player:getY()) + self.mapX
+    local py = api:worldToUIY(self.player:getX(), self.player:getY()) + self.mapY
+    self:drawMapClippedRect(px - 3, py - 3, 7, 7, 1, 0.1, 0.65, 1)
 
     -- Draw map border on top of everything
     self:drawRectBorder(self.mapX, self.mapY, self.mapW, self.mapH, 0.8, 0.4, 0.4, 0.4)
@@ -760,6 +802,8 @@ function ISRegionMapPicker:getPropertiesFromForm(baseProps)
         end
     end
 
+    props.zombieDensity, props.zombiePopulationMaxDensity = nil, nil
+
     local maxHits = math.floor(tonumber(self.maxHitsEntry:getText()) or 1)
     if maxHits < 1 then
         maxHits = 1
@@ -812,10 +856,8 @@ function ISRegionMapPicker:onReset()
 end
 
 function ISRegionMapPicker:onSubmit()
-    local player = getPlayer()
-    if not player then
-        return
-    end
+    local player = self.player or getPlayer()
+    if not player or player:getAccessLevel() ~= "admin" or self.browsing or self.pending then return end
 
     if self.drawingDrag or not self.point1 or not self.point2 then
         player:Say(T("SaySelectBoth"), 1, 0.3, 0.3, UIFont.Small, 2, "radio")
@@ -872,11 +914,13 @@ function ISRegionMapPicker:onSubmit()
 
     if self.isEditMode then
         regionDef.originalId = self.editOriginalId or id
-        sendClientCommand("RegionManager", "UpdateRegion", regionDef)
+        self:setPending("RegionUpdate")
+        sendClientCommand(player, "RegionManager", "UpdateRegion", regionDef)
         player:Say(getText("UI_RMMP_SayUpdating", name), 0.7, 0.7, 1, UIFont.Small, 2, "radio")
         RegionManager.Log("MapPicker", "Sent UpdateRegion: " .. tostring(regionDef.originalId) .. " -> " .. id)
     else
-        sendClientCommand("RegionManager", "AddRegion", regionDef)
+        self:setPending("RegionAdd")
+        sendClientCommand(player, "RegionManager", "AddRegion", regionDef)
         player:Say(string.format(T("SaySubmitting"), name), 0.7, 0.7, 1, UIFont.Small, 2, "radio")
         RegionManager.Log("MapPicker", "Sent AddRegion: " .. id .. ", forcedPvP=" .. tostring(props.forcedPvP))
     end
@@ -887,25 +931,45 @@ function ISRegionMapPicker:onDelete()
         return
     end
 
-    local player = getPlayer()
+    local player = self.player or getPlayer()
     local originalId = self.editOriginalId or (self.editRegion and self.editRegion.id)
-    if not player or not originalId or originalId == "" then
+    if not player or player:getAccessLevel() ~= "admin" or self.pending or not originalId or originalId == "" then
         return
     end
 
-    sendClientCommand("RegionManager", "DeleteRegion", {
+    self:setPending("RegionDelete")
+    sendClientCommand(player, "RegionManager", "DeleteRegion", {
         originalId = originalId
     })
     player:Say(getText("UI_RMMP_SayDeleting", tostring(originalId)), 1, 0.6, 0.2, UIFont.Small, 2, "radio")
 end
 
-function ISRegionMapPicker:onBack()
-    self:close()
-    RegionManager.AdminPanel.Open()
+function ISRegionMapPicker:setPending(action)
+    self.pending = action
+    for _, button in ipairs({self.resetBtn, self.submitBtn, self.cancelBtn, self.deleteBtn}) do
+        button:setEnable(action == nil)
+    end
 end
 
 function ISRegionMapPicker:onCancel()
-    self:close()
+    if not self.pending then self:showBrowser() end
+end
+
+function RegionManager.MapPicker.OnServerCommand(command, args)
+    local panel = RegionManager.MapPicker.instance
+    if not panel then return end
+    if command == "AllZoneBoundaries" then
+        panel:populateList()
+    elseif panel.pending then
+        local action = panel.pending
+        if command == action .. "Failed" then
+            panel:setPending(nil)
+        elseif command == (action == "RegionAdd" and "RegionAdded" or action .. "d") then
+            panel:setPending(nil)
+            panel.selectedRegionId = command ~= "RegionDeleted" and args.id or nil
+            panel:showBrowser()
+        end
+    end
 end
 
 function ISRegionMapPicker:close()
@@ -945,66 +1009,33 @@ end
 -- ============================================================================
 -- Public API
 -- ============================================================================
-function RegionManager.MapPicker.Open()
-    local player = getPlayer()
-    if not player then
-        return
+function RegionManager.MapPicker.Open(player)
+    player = player or getPlayer()
+    if not player then return end
+    local current = RegionManager.MapPicker.instance
+    if current then
+        current:bringToTop()
+        return current
     end
 
-    if player:getAccessLevel() == "None" then
-        return
-    end
-
-    local width = math.min(1280, getCore():getScreenWidth() - 40)
-    local height = math.min(850, getCore():getScreenHeight() - 40)
-    local x = (getCore():getScreenWidth() - width) / 2
-    local y = (getCore():getScreenHeight() - height) / 2
-
-    local panel = ISRegionMapPicker:new(x, y, width, height)
-    panel.isEditMode = false
-    panel.editRegion = nil
-    panel.editOriginalId = nil
+    local screenW, screenH = getCore():getScreenWidth(), getCore():getScreenHeight()
+    local width, height = math.min(1280, screenW - 40), math.min(850, screenH - 40)
+    local panel = ISRegionMapPicker:new((screenW-width)/2, (screenH-height)/2, width, height)
+    panel.player = player
     RegionManager.MapPicker.instance = panel
     panel:initialise()
     panel:addToUIManager()
     panel:setVisible(true)
-
-    RegionManager.Log("MapPicker", "Panel opened by: " .. player:getUsername())
+    if not (RegionManager.Client and RegionManager.Client.zoneData) then
+        sendClientCommand(player, "RegionManager", "RequestAllBoundaries", {})
+    end
+    return panel
 end
 
----@param region RegionDefinition
 function RegionManager.MapPicker.OpenForEdit(region)
-    local player = getPlayer()
-    if not player then
-        return
-    end
-
-    if player:getAccessLevel() == "None" then
-        return
-    end
-
-    if not region or not region.id then
-        return
-    end
-
-    local width = math.min(1280, getCore():getScreenWidth() - 40)
-    local height = math.min(850, getCore():getScreenHeight() - 40)
-    local x = (getCore():getScreenWidth() - width) / 2
-    local y = (getCore():getScreenHeight() - height) / 2
-
-    local panel = ISRegionMapPicker:new(x, y, width, height)
-    panel.isEditMode = true
-    panel.editRegion = region
-    panel.editOriginalId = region.id
-    RegionManager.MapPicker.instance = panel
-    panel:initialise()
-    panel:addToUIManager()
-    panel:setVisible(true)
-
-    RegionManager.Log("MapPicker", "Edit panel opened by: " .. player:getUsername() .. " for region " ..
-              tostring(region.id))
+    if not region or not region.id or region.isAutoGenerated then return end
+    local panel = RegionManager.MapPicker.Open()
+    if panel then panel:beginEdit(region) end
 end
-
-RegionManager.Log("MapPicker", "Map picker module loaded")
 
 return RegionManager.MapPicker

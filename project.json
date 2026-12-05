@@ -15,7 +15,7 @@
     "mods": {
         "Apocalipsebr-regions": {
             "name": "ApocalipseBR - Regioes",
-            "description": "Custom region management with PVP zones, zombie density control, sprinter zones, and sprinter screaming. Sprinter scream feature originally by SIMBAproduz."
+            "description": "Custom region management with PVP zones, regional zombie population control, sprinter zones, and sprinter screaming. Sprinter scream feature originally by SIMBAproduz."
         }
     }
 }

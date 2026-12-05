@@ -209,12 +209,6 @@ local function OnServerCommand(module, command, args)
             local msg = "Region '" .. (args.name or args.id) .. "' deleted successfully! All zones reloaded."
             player:Say(msg, 0.3, 1, 0.3, UIFont.Medium, 3, "radio")
         end
-        if RegionManager and RegionManager.MapPicker and RegionManager.MapPicker.instance then
-            RegionManager.MapPicker.instance:close()
-        end
-        if RegionManager and RegionManager.AdminPanel and RegionManager.AdminPanel.Open then
-            RegionManager.AdminPanel.Open()
-        end
         log("Region deleted: " .. tostring(args.id))
 
     elseif command == "RegionDeleteFailed" then
@@ -225,6 +219,7 @@ local function OnServerCommand(module, command, args)
         end
         log("Region delete failed: " .. tostring(args.reason))
     end
+    if RegionManager.MapPicker then RegionManager.MapPicker.OnServerCommand(command,args) end
 end
 
 -- Request zone info for current position

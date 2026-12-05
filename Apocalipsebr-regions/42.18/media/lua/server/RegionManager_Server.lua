@@ -62,6 +62,7 @@ local function buildZoneBoundariesPayload()
             id = data.region.id,
             name = data.region.name,
             bounds = data.bounds,
+            z = data.region.z or 0,
             color = data.properties.color or {
                 r = 0,
                 g = 255,
@@ -130,6 +131,8 @@ local function getMergedProperties(region)
         end
     end
 
+    props.zombieDensity, props.zombiePopulationMaxDensity = nil, nil
+
     -- Missing per-region policy means forced PvP for PvP-enabled regions.
     if props.pvpEnabled == true and props.forcedPvP == nil then props.forcedPvP = true end
     return props
@@ -155,8 +158,7 @@ local function registerRegion(region)
     if props.pvpEnabled == true or props.zombiePopulationTarget ~= nil then
         log("Region '" .. region.id .. "' policy: pvpEnabled=" .. tostring(props.pvpEnabled)
             .. ", forcedPvP=" .. tostring(props.forcedPvP)
-            .. ", populationTarget=" .. tostring(props.zombiePopulationTarget)
-            .. ", maxDensity=" .. tostring(props.zombiePopulationMaxDensity))
+            .. ", populationTarget=" .. tostring(props.zombiePopulationTarget))
     end
 
     -- Pre-calculate rectangle bounds from two opposite corners
@@ -656,8 +658,7 @@ local function addHotRegion(player, args)
     -- Only new definitions default to optional PvP. Do not migrate old raw nils.
     if newRegion.customProperties.forcedPvP == nil then newRegion.customProperties.forcedPvP = false end
     log("New region '" .. id .. "': forcedPvP=" .. tostring(newRegion.customProperties.forcedPvP)
-        .. ", populationTarget=" .. tostring(newRegion.customProperties.zombiePopulationTarget)
-        .. ", maxDensity=" .. tostring(newRegion.customProperties.zombiePopulationMaxDensity))
+        .. ", populationTarget=" .. tostring(newRegion.customProperties.zombiePopulationTarget))
     -- Append and save to file
     table.insert(currentRegions, newRegion)
     local writeOk = writeRegionsFile(currentRegions)

@@ -15,9 +15,10 @@ module.exports = function(mod, run) {
         local logs={}
         RegionManager.Log=function(_,message) logs[#logs+1]=message end
         local C=RegionManager.Config.Population
-        C.SettleMs=20; C.RetryMs=20; C.IntervalSeconds=1; C.SpawnSpacingMs=0
+        C.FirstSpawnDelayMs=20; C.RetryMs=20; C.IntervalSeconds=1; C.SpawnSpacingMs=0
         local clock, loaded, missing, water, wall, safehouse, occupied = 0,true,false,false,false,false,false
         local clockStep=10
+        local chunkAvailable
         local stairs, nofloor, vehicle, collision = false,false,false,false
         local door, window, fence = false,false,false
         local worldSquares, waterReads, squareReads, pathChecks = nil, {}, {}, 0
@@ -85,7 +86,8 @@ module.exports = function(mod, run) {
         local cell={
             getChunkForGridSquare=function(_,x,y,z)
                 probes=probes+1
-                if loaded and not (missing and x==8 and y==8) then return {} end
+                if loaded and not (missing and x==8 and y==8)
+                    and (not chunkAvailable or chunkAvailable(x,y)) then return {} end
             end,
             getGridSquare=function(_,x,y,z)
                 reads=reads+1
@@ -114,7 +116,9 @@ module.exports = function(mod, run) {
         ModData={getOrCreate=function() return state end}
         local randomCoordinate=0
         ZombRand=function(a,b)
-            if not b then return 0 end
+            if not b then return math.min(1,a-1) end
+            if a==8 and b==16 then return 14 end
+            if a==0 and b==8 then return 1 end
             if b==32 then randomCoordinate=randomCoordinate+1; return randomCoordinate%2==1 and 14 or 1 end
             return a
         end
@@ -187,7 +191,7 @@ module.exports = function(mod, run) {
         C.CensusSquaresPerStep=1
         RegionManager.Server.registeredZones.test.properties.zombiePopulationBudget=0
         local moved=false
-        for i=1,1500 do
+        for i=1,2500 do
             ticks(1)
             local status=RegionManager.Population.GetStatus('test')
             if status.observed==1 and not moved then z.x=14; moved=true end
@@ -224,10 +228,10 @@ module.exports = function(mod, run) {
         end
         loaded=false; ticks(100)
         local status=RegionManager.Population.GetStatus('test')
-        assert(not status.ready and status.observed==0,'unloading must discard the reference set')
-        loaded=true; ticks(200)
+        assert(status.loadedTarget==0 and status.observed==0,'unloading must remove detached references')
+        loaded=true; ticks(2000)
         status=RegionManager.Population.GetStatus('test')
-        assert(status.ready and status.observed==1,'reloading must initialize a fresh set')
+        assert(status.ready and status.observed==1,'the rolling census must rediscover loaded zombies')
         C.Enabled=false; ticks(1)
         assert(RegionManager.Population.GetStatus('test')==nil,'disable must release runtime ledgers')
     `, 'population throttles maintenance and clears ledgers on unload or disable');
@@ -347,7 +351,7 @@ module.exports = function(mod, run) {
         assert(spawned==4 and state.regions.test.issued==4,'respawn must stop at persisted allowance')
         zombies={}; loadModule(); ticks(1000)
         assert(spawned==4,'restart must preserve allowance')
-    `, 'population density, bounded work, replenishment and persistence');
+    `, 'population target, bounded work, replenishment and persistence');
 
     run(fixture + `
         C.CensusSquaresPerStep=1
@@ -355,34 +359,64 @@ module.exports = function(mod, run) {
         local status=RegionManager.Population.GetStatus('test')
         assert(spawned>0 and not status.ready and status.censusTiles>0,
             'placement must succeed while the initial census is still scanning')
-        local before=status.censusTiles
+        local before=spawned
         players[1].x=1000
         ticks(100)
-        assert(RegionManager.Population.GetStatus('test').censusTiles>before,
-            'the initial census must continue after the player leaves')
+        assert(spawned==before,'departure must stop additions during the initial census')
     `, 'population spawns during the initial census');
 
     run(fixture + `
+        local props=RegionManager.Server.registeredZones.test.properties
+        props.zombiePopulationTarget=4
+        props.zombiePopulationBudget=4
+        props.zombiePopulationMaxDensity=0
+        zombies={zombie(15,1,0),zombie(16,1,0)}
+        ticks(1000)
+        assert(spawned==2,'obsolete density must not limit eligible additions')
+    `, 'population ignores saved density settings');
+
+    run(fixture.replace('C.FirstSpawnDelayMs=20; ', '') + `
+        clockStep=100
+        local status
+        repeat ticks(1); status=RegionManager.Population.GetStatus('test') until status.scanStarted
+        local firstAt=status.scanStarted+30000
+        while clock+clockStep < firstAt do ticks(1) end
+        assert(spawned==0,'first addition must wait 30 real seconds from scan start')
+        ticks(3)
+        assert(spawned==1,'first addition should run on the next available scheduler turn')
+    `, 'population schedules the first addition 30 seconds after scan start');
+
+    run(fixture + `
         local region=RegionManager.Server.registeredZones.test
-        worldSquares={}
-        for x=0,31 do worldSquares[x..':1:0']={} end
-        worldSquares['19:9:0']={}; worldSquares['19:10:0']={}; worldSquares['20:1:0']={}
-        region.properties.zombiePopulationTarget=4
-        region.properties.zombiePopulationMaxDensity=0.2
-        C.CensusSquaresPerStep=1
-        zombies={zombie(19,9,0),zombie(20,1,0),zombie(14,1,1)}
-        ticks(500)
-        assert(spawned==0,'a same-floor zombie in the candidate block must block the addition')
-        assert(not RegionManager.Population.GetStatus('test').ready)
-        zombies[1].y=10
-        ticks(500)
-        assert(spawned==1,'the next block and other floors must not consume local density')
-        assert(RegionManager.Population.GetStatus('test').target==4,
-            'local density must not scale down the configured region target')
-    `, 'population limits additions per 10-by-10 block before census completion');
+        region.properties.zombiePopulationTarget=10
+        region.properties.zombiePopulationBudget=10
+        region.properties.zombieRespawn=false
+        local partial=true
+        chunkAvailable=function(x,y) return x>=0 and x<=24 and y>=0 and y<=(partial and 8 or 24) end
+        ticks(1500)
+        local status=RegionManager.Population.GetStatus('test')
+        assert(status.loadedTiles==512 and status.loadedTarget==5 and spawned==5,
+            'half coverage should permit five of ten additions')
+        assert(not state.regions.test.completed,'partial coverage must not complete a one-shot encounter')
+        partial=false; ticks(1500)
+        assert(spawned==10 and state.regions.test.completed,
+            'expanded coverage should continue toward the configured target')
+    `, 'population scales its target and revisits coverage');
+
+    run(fixture + `
+        chunkAvailable=function(x,y)
+            return x>=0 and x<=24 and y>=0 and y<=24 and x~=16
+        end
+        local props=RegionManager.Server.registeredZones.test.properties
+        props.zombiePopulationTarget=10
+        props.zombiePopulationBudget=10
+        ticks(1500)
+        local status=RegionManager.Population.GetStatus('test')
+        assert(status.loadedTiles==512 and status.loadedTarget==5 and spawned==5,
+            'a loaded chunk island disconnected from the player should not count')
+    `, 'population excludes disconnected loaded chunk islands');
 
     for (const [name, setup] of [
-        ['unloaded interior chunk', 'missing=true'],
         ['water', 'water=true'],
         ['occupied square', 'occupied=true'],
         ['safehouse', 'safehouse=true'],
@@ -396,15 +430,13 @@ module.exports = function(mod, run) {
         ['nearby second player', 'players[2]=player(2,14,1,0)'],
         ['noZombies overlap', `RegionManager.Server.registeredZones.excluded=zone('excluded',{noZombies=true})`],
         ['disabled module', 'C.Enabled=false'],
-        ['density zero', 'RegionManager.Server.registeredZones.test.properties.zombiePopulationMaxDensity=0'],
         ['no explicit target', 'RegionManager.Server.registeredZones.test.properties.zombiePopulationTarget=nil']
     ]) {
         run(fixture + `${setup}; ticks(700); assert(spawned==0, '${name}')`, `population rejects ${name}`);
     }
 
     run(fixture + `
-        missing=true; ticks(50); assert(spawned==0)
-        missing=false; ticks(500); assert(spawned>0)
+        ticks(500); assert(spawned>0)
         zombies={}; loaded=false; ticks(1000)
         local before=spawned
         assert(before<=2,'unload must stop topups')
@@ -457,11 +489,11 @@ module.exports = function(mod, run) {
         for i=1,500 do
             ticks(1)
             local status=RegionManager.Population.GetStatus('test')
-            if status and status.phase=='search' then missing=true; break end
+            if status and status.phase=='search' then loaded=false; break end
         end
         ticks(1000)
         local status=RegionManager.Population.GetStatus('test')
-        assert(not status.ready and status.observed==0,'unload detection must clear the ledger')
+        assert(status.loadedTarget==0 and status.observed==0,'unload detection must clear available coverage')
         local before=spawned; ticks(500); assert(spawned==before,'no additions after unload detection')
     `, 'population watches regional coverage independently of spawning');
 
@@ -524,8 +556,8 @@ module.exports = function(mod, run) {
         worldSquares={}
         for x=0,31 do for y=0,31 do worldSquares[x..':'..y..':0']={} end end
         players[1].x=31; players[1].y=31
-        clockStep=100; C.SettleMs=3000
-        ticks(240)
+        clockStep=100; C.FirstSpawnDelayMs=30000
+        ticks(460)
         assert(spawned>0,'directed search must reach a distant player at ten ticks/sec')
     `, 'population directed search avoids breadth-first flooding at real server cadence');
 
@@ -610,5 +642,5 @@ module.exports = function(mod, run) {
         ticks(700)
         assert(spawned==0,'route must be rechecked after geometry changes')
     `, 'population revalidates live path geometry before spawning');
-    console.log('Population coverage, density/count, placement, work budgets and persistence checks passed.');
+    console.log('Population coverage, proportional target, placement, work budgets and persistence checks passed.');
 };

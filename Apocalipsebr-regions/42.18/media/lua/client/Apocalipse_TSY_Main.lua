@@ -263,7 +263,8 @@ local function Apocalipse_TSY_ScheduleNearScream(zombie, voiceIndex, vars)
     local vol = globalVol * nearMult * periodMult
 
     Apocalipse_TSY_Delay(function()
-        if zombie and not zombie:isDead() and (not zombie.isFakeDead or not zombie:isFakeDead()) and
+        if zombie and not zombie:getModData().Apocalipse_TSY_IsModuleZombie
+            and not zombie:isDead() and (not zombie.isFakeDead or not zombie:isFakeDead()) and
             (not zombie.isOnFloor or not zombie:isOnFloor()) then
             if useWorld then
                 local sq = zombie:getSquare()

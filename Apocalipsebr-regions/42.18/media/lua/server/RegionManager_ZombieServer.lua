@@ -40,6 +40,7 @@ end
 -- Fast lookup cache for zombies already loaded on the server.
 -- Key: reliable persistentID, Value: IsoZombie reference.
 local ZombieRefByPID = {}
+local managedByID = setmetatable({}, { __mode = "v" })
 
 local function cacheZombieRefByPID(zombie, persistentID)
     if not zombie or zombie:isDead() then
@@ -89,6 +90,69 @@ local function Apocalipse_TSY_GetGlobalModData()
         modData.zombies = {}
     end
     return modData
+end
+
+local function sendManagedState(player, zombie, data, pid, previousOutfitID, hitUpdate)
+    local onlineID = zombie:getOnlineID()
+    if onlineID < 0 then return end
+    managedByID[onlineID] = zombie
+    local payload = ZombieHelper.BuildConfirmPayload(onlineID, data)
+    payload.pid, payload.outfit = pid, data.managedOutfit
+    payload.outfitID = zombie:getPersistentOutfitID()
+    payload.previousOutfitID = previousOutfitID
+    payload.hitUpdate = hitUpdate
+    payload.x, payload.y, payload.level = zombie:getX(), zombie:getY(), zombie:getZ()
+    payload.hitCounter, payload.maxHits = data.toughnessHitCounter or 0, data.maxHits
+    payload.health = zombie:getHealth()
+    if player then
+        sendServerCommand(player, "Apocalipse_TSY", "ManagedZombieState", payload)
+    else
+        ZombieHelper.SendToPlayersNear("Apocalipse_TSY", "ManagedZombieState", payload, payload.x, payload.y,
+            getToughHitSyncRadius())
+    end
+end
+
+--- Resolve an already attached zombie without scanning the cell.
+function RegionManager.ZombieModules.getManagedServerZombie(onlineID)
+    local zombie = managedByID[onlineID]
+    local square = zombie and zombie:getSquare()
+    if zombie and zombie:getOnlineID() == onlineID and not zombie:isDead()
+        and square and square:getMovingObjects():contains(zombie) then
+        return zombie
+    end
+end
+
+local function resolveManagedRequest(player, args)
+    local onlineID = tonumber(args.zombieID)
+    if not player or not onlineID or onlineID < 0
+        or not RegionManager.ZombieModules.getById(args.managedModule) then return end
+    local zombie = managedByID[onlineID]
+    if not zombie or zombie:getOnlineID() ~= onlineID or zombie:isDead()
+        or not zombie:getSquare() or not zombie:getSquare():getMovingObjects():contains(zombie) then
+        zombie = ZombieHelper.FindZombieByOnlineID(onlineID)
+    end
+    if not zombie then return end
+    local dx, dy = player:getX() - zombie:getX(), player:getY() - zombie:getY()
+    if dx * dx + dy * dy > getToughHitSyncRadius() ^ 2 then return end
+    local records = Apocalipse_TSY_GetGlobalModData().zombies
+    local pid = ZombieHelper.GetReliablePID(zombie)
+    local data = pid and records[pid]
+    if not data or not data._moduleId then
+        -- The dedicated server may have the persistent outfit ID before it has a visual.
+        if not zombie:isPersistentOutfitInit() and zombie:getPersistentOutfitID() ~= 0 then
+            zombie:dressInPersistentOutfitID(zombie:getPersistentOutfitID())
+        end
+        local outfit = zombie:getOutfitName()
+        local moduleDef = RegionManager.ZombieModules.getByOutfit(outfit)
+        if moduleDef and moduleDef.id == args.managedModule then
+            pid = RegionManager.ZombieModules.attachServerZombie(zombie, moduleDef, outfit)
+            data = pid and records[pid]
+        end
+    end
+    if data and data._moduleId == args.managedModule then
+        managedByID[onlineID] = zombie
+        return zombie, data, pid
+    end
 end
 
 local function Apocalipse_TSY_ClearAllZombieStates()
@@ -174,7 +238,7 @@ local function Apocalipse_TSY_PeriodicCleanup()
 
     local removed = 0
     for pid in pairs(globalData.zombies) do
-        if not activeZombies[pid] then
+        if not activeZombies[pid] and not globalData.zombies[pid]._moduleId then
             globalData.zombies[pid] = nil
             removed = removed + 1
         end
@@ -533,7 +597,13 @@ local function Apocalipse_TSY_OnClientCommand(module, command, player, args)
         return
     end
 
-    if command == "ZombieHitTough" and player and args.zombieID then
+    if command == "RequestManagedZombie" and args then
+        local zombie, data, pid = resolveManagedRequest(player, args)
+        if zombie then sendManagedState(player, zombie, data, pid) end
+        return
+    end
+
+    if command == "ZombieHitTough" and player and args and args.zombieID then
         local zombieID = args.zombieID
         local x, y = args.x, args.y
         local globalData = Apocalipse_TSY_GetGlobalModData()
@@ -541,7 +611,13 @@ local function Apocalipse_TSY_OnClientCommand(module, command, player, args)
         -- Prefer the client-provided reliable PID and resolve through cache.
         -- This avoids scanning the whole server zombie list for every hit.
         local persistentID = args.persistentID
-        local zombie = getCachedZombieRefByPID(persistentID)
+        local zombie, managed
+        if args.managedModule then
+            zombie, managed, persistentID = resolveManagedRequest(player, args)
+            if not zombie then return end
+        else
+            zombie = getCachedZombieRefByPID(persistentID)
+        end
 
         -- Fallback for first-seen zombies or stale cache entries.
         if not zombie then
@@ -556,7 +632,11 @@ local function Apocalipse_TSY_OnClientCommand(module, command, player, args)
             persistentID = args.persistentID
         end
 
-        local stored = persistentID and globalData.zombies[persistentID]
+        local stored = managed or (persistentID and globalData.zombies[persistentID])
+        if managed and (not managed.isTough or (managed.toughnessHitCounter or 0) >= managed.maxHits) then
+            sendManagedState(player, zombie, managed, persistentID)
+            return
+        end
 
         if stored and stored.isTough then
             if not stored.toughnessHitCounter then
@@ -580,6 +660,11 @@ local function Apocalipse_TSY_OnClientCommand(module, command, player, args)
                 modData.Apocalipse_TSY_ToughnessType = isExhausted and "exhausted" or "tough"
                 modData.Apocalipse_TSY_ToughnessHitCounter = stored.toughnessHitCounter
                 modData.Apocalipse_TSY_ToughnessMaxHits = maxHits
+            end
+
+            if stored._moduleId and zombie then
+                sendManagedState(nil, zombie, stored, persistentID, nil, true)
+                return
             end
 
             local syncX = zombie and zombie:getX() or x
@@ -624,14 +709,10 @@ end
 -- ========================================================================
 
 Events.OnInitWorld.Add(function()
-    -- Completely re persisted ModData so nothing survives a restart
-    if ModData.exists("Apocalipse_TSY_ZombieStates") then
-        ModData.remove("Apocalipse_TSY_ZombieStates")
+    local data = Apocalipse_TSY_GetGlobalModData()
+    for pid, decisions in pairs(data.zombies) do
+        if not decisions._moduleId then data.zombies[pid] = nil end
     end
-    -- Recreate a fresh, empty table
-    local freshData = ModData.getOrCreate("Apocalipse_TSY_ZombieStates")
-    freshData.zombies = {}
-    debugPrint("Apocalipse_TSY Server: Server startup - ModData fully wiped and recreated")
 
     -- Events.EveryTenMinutes.Add(Apocalipse_TSY_PeriodicCleanup)
     -- print("Apocalipse_TSY Server: Periodic cleanup scheduled (every 10 minutes)")
@@ -669,7 +750,9 @@ local function applyDecisionsToZombie(zombie, data)
     local modData = zombie:getModData()
     local expectedSpeedType = nil
 
-    if data.isSprinter then
+    if data.externalCombat then
+        modData.Apocalipse_TSY_ExpectedSpeed = nil
+    elseif data.isSprinter then
         zombie:doSprinter()
         expectedSpeedType = 1
     elseif data.isShambler then
@@ -691,7 +774,7 @@ local function applyDecisionsToZombie(zombie, data)
         data.maxHits = maxHits
         data.toughnessHitCounter = data.toughnessHitCounter or 0
         modData.Apocalipse_TSY_IsToughZombie = true
-        modData.Apocalipse_TSY_ToughnessType = "tough"
+        modData.Apocalipse_TSY_ToughnessType = data.toughnessHitCounter >= maxHits and "exhausted" or "tough"
         modData.Apocalipse_TSY_ToughnessHitCounter = data.toughnessHitCounter
         modData.Apocalipse_TSY_ToughnessMaxHits = maxHits
     else
@@ -705,6 +788,76 @@ local function applyDecisionsToZombie(zombie, data)
 
 end
 
+local managedAnnouncements = {}
+
+local function getManagedPID(zombie)
+    local outfitID = RegionManager.ZombieModules.outfitIdentity(zombie:getPersistentOutfitID())
+    if outfitID ~= 0 then return string.format("%d_%d", outfitID, zombie:isFemale() and 1 or 0) end
+end
+
+--- Register a live module zombie after conversion or server recreation.
+function RegionManager.ZombieModules.attachServerZombie(zombie, moduleDef, outfit, previousPID, previousOutfitID)
+    if not zombie or not moduleDef or not outfit then return end
+    local pid = getManagedPID(zombie)
+    if not pid then return end
+    local records = Apocalipse_TSY_GetGlobalModData().zombies
+    local data = records[pid]
+    -- A conversion must not reuse another managed zombie's persistent armor record.
+    if data and data._moduleId and previousOutfitID ~= nil
+        and RegionManager.ZombieModules.outfitIdentity(previousOutfitID)
+            ~= RegionManager.ZombieModules.outfitIdentity(zombie:getPersistentOutfitID()) then
+        return
+    end
+    local rawPID = ZombieHelper.GetPersistentID(zombie)
+    local previous = rawPID and records[rawPID]
+    if rawPID ~= pid and previous and previous._moduleId == moduleDef.id and (not data or not data._moduleId) then
+        data = previous
+        records[pid], records[rawPID] = previous, nil
+    end
+    if not data or data._moduleId ~= moduleDef.id then
+        data = RegionManager.ZombieModules.buildDecisions(moduleDef, zombie:getX(), zombie:getY())
+        records[pid] = data
+    elseif moduleDef.stats.isTough and not data.isTough then
+        -- Apply armor to saved members of a module that previously had none.
+        data.isTough = true
+        data.maxHits = moduleDef.stats.maxHits or RegionManager.Shared.DEFAULT_MAX_HITS
+        data.toughnessHitCounter = 0
+    end
+    if not moduleDef.externalCombat and moduleDef.stats.bossHealth and (not data.isTough or (data.toughnessHitCounter or 0) < data.maxHits) then
+        zombie:setHealth(moduleDef.stats.bossHealth)
+    end
+    if previousPID and previousPID ~= pid and records[previousPID] and not records[previousPID]._moduleId then
+        records[previousPID] = nil
+        clearCachedZombieRefByPID(previousPID)
+    end
+    data.managedOutfit = outfit
+    local flags = zombie:getModData()
+    flags.Apocalipse_TSY_AssignedPID = pid
+    flags.Apocalipse_TSY_ForceModuleId = moduleDef.id
+    data.externalCombat = moduleDef.externalCombat == true or nil
+    if zombie:getOnlineID() >= 0 then managedByID[zombie:getOnlineID()] = zombie end
+    applyDecisionsToZombie(zombie, data)
+    cacheZombieRefByPID(zombie, pid)
+    managedAnnouncements[zombie] = { pid = pid, previousOutfitID = previousOutfitID }
+    if moduleDef.onServerAttach then
+        local ok, err = pcall(moduleDef.onServerAttach, zombie, outfit)
+        if not ok then print("RegionManager.ZombieModules: " .. moduleDef.id .. " onServerAttach: " .. tostring(err)) end
+    end
+    return pid
+end
+
+Events.OnTick.Add(function()
+    for zombie, entry in pairs(managedAnnouncements) do
+        managedAnnouncements[zombie] = nil
+        if not zombie:isDead() and zombie:getOnlineID() >= 0 then
+            local data = Apocalipse_TSY_GetGlobalModData().zombies[entry.pid]
+            if data and ZombieHelper.GetReliablePID(zombie) == entry.pid then
+                sendManagedState(nil, zombie, data, entry.pid, entry.previousOutfitID)
+            end
+        end
+    end
+end)
+
 local function onZombieCreate(zombie)
     if not zombie then
         return
@@ -716,6 +869,23 @@ local function onZombieCreate(zombie)
                        tostring(zombie:getOnlineID()))
         return
     end
+    local records = Apocalipse_TSY_GetGlobalModData().zombies
+    local saved = RegionManager.ZombieModules.hasRegisteredOutfits() and records[getManagedPID(zombie)]
+    if not saved or not saved._moduleId then saved = records[persistentID] end
+    local moduleDef = saved and saved._moduleId and RegionManager.ZombieModules.getById(saved._moduleId)
+    local outfit = moduleDef and saved.managedOutfit
+    if not outfit and RegionManager.ZombieModules.hasRegisteredOutfits() then
+        if moduleDef and not zombie:isPersistentOutfitInit() and zombie:getPersistentOutfitID() ~= 0 then
+            zombie:dressInPersistentOutfitID(zombie:getPersistentOutfitID())
+        end
+        outfit = zombie:getOutfitName()
+        moduleDef = RegionManager.ZombieModules.getByOutfit(outfit)
+    end
+    if moduleDef then
+        RegionManager.ZombieModules.attachServerZombie(zombie, moduleDef, outfit)
+        return
+    end
+
     local decisions = RegionManagerZombie_OnZombieCreate(persistentID, zx, zy)
     if decisions then
         applyDecisionsToZombie(zombie, decisions)

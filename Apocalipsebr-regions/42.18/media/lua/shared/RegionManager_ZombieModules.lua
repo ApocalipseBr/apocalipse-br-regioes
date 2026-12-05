@@ -26,6 +26,14 @@ RegionManager.ZombieModules._registry = RegionManager.ZombieModules._registry or
 -- Module ID -> moduleDef lookup
 RegionManager.ZombieModules._byId = RegionManager.ZombieModules._byId or {}
 
+-- Kahlua provides pairs() but does not expose Lua's global next().
+-- Cache the answer because every zombie creation checks the registry.
+local hasRegisteredOutfits = false
+for _ in pairs(RegionManager.ZombieModules._registry) do
+    hasRegisteredOutfits = true
+    break
+end
+
 --- Register a custom zombie module.
 --- After registration, any zombie whose outfit matches one of `moduleDef.outfitNames`
 --- will receive guaranteed stat overrides and optional client-side sound/behavior.
@@ -33,6 +41,14 @@ RegionManager.ZombieModules._byId = RegionManager.ZombieModules._byId or {}
 ---@param moduleDef table Module definition with the following shape:
 ---   id           string              Unique module identifier (e.g. "nemesis")
 ---   outfitNames  string[]            Outfit names that trigger this module
+---   protectFirstHit? boolean         Shield an unsynced client's first hit while confirming armor
+---   resistKnockback? boolean         Enable knockback resistance for weapon hits
+---   knockbackResistanceChance? number  Percent chance per hit (default 100 when enabled)
+---   onServerAttach? function(zombie, outfitName)  Restore module-specific server state
+---   onClientAttach? function(zombie, outfitName)  Initialize client state after the property stamp
+---   onHitZombie? function(zombie, attacker, bodyPart, weapon)  Pre-damage notification for tracked zombies
+---   onClientDetach? function(zombie)              Release module state on unload, death or reuse
+---   externalCombat? boolean   Apply managed identity and hit-count armor without Regiões behavior or HP overrides
 ---   stats        table               Property overrides applied instead of region RNG:
 ---     isSprinter?        boolean
 ---     isShambler?        boolean
@@ -62,6 +78,7 @@ RegionManager.ZombieModules._byId = RegionManager.ZombieModules._byId or {}
 ---     killBonus?         number       Flat kill bonus (overrides computed value)
 ---   sounds       table|nil           Client-side sound configuration:
 ---     suppressVanilla  boolean        Stop vanilla zombie voice sounds
+---     voicePrefix?    string         Route native voice, bite and hurt to registered sounds under this prefix
 ---     theme?           table          { name=string, range=number, loop=boolean }
 ---     onDetect?        table          { name=string, range=number }
 ---     periodic?        table[]        { { names=string[], cooldownTicks=number, chance=number }, ... }
@@ -86,6 +103,15 @@ function RegionManager.ZombieModules.register(moduleDef)
         moduleDef.stats = {}
     end
 
+    local previous = RegionManager.ZombieModules._byId[moduleDef.id]
+    if previous then
+        for _, outfitName in ipairs(previous.outfitNames) do
+            if RegionManager.ZombieModules._registry[outfitName] == previous then
+                RegionManager.ZombieModules._registry[outfitName] = nil
+            end
+        end
+    end
+
     -- Store by ID
     RegionManager.ZombieModules._byId[moduleDef.id] = moduleDef
 
@@ -98,6 +124,7 @@ function RegionManager.ZombieModules.register(moduleDef)
                   "', overwriting with '" .. moduleDef.id .. "'")
         end
         RegionManager.ZombieModules._registry[outfitName] = moduleDef
+        hasRegisteredOutfits = true
     end
 
     print("RegionManager.ZombieModules: Registered module '" .. moduleDef.id ..
@@ -110,6 +137,15 @@ end
 function RegionManager.ZombieModules.getByOutfit(outfitName)
     if not outfitName then return nil end
     return RegionManager.ZombieModules._registry[outfitName]
+end
+
+function RegionManager.ZombieModules.hasRegisteredOutfits()
+    return hasRegisteredOutfits
+end
+
+-- The engine toggles bit 15 when a hat is lost; the outfit variant stays the same.
+function RegionManager.ZombieModules.outfitIdentity(outfitID)
+    return outfitID - (math.floor(outfitID / 32768) % 2) * 32768
 end
 
 --- Look up a registered module by its ID.

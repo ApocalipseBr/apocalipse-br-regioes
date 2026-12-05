@@ -257,3 +257,11 @@ option RegionManager.EnforcePVP
     page = RegionManager,
     translation = RegionManager_EnforcePVP,
 }
+
+option RegionManager.SprinterFenceVaults
+{
+    type = boolean,
+    default = true,
+    page = RegionManager,
+    translation = RegionManager_SprinterFenceVaults,
+}

@@ -1047,9 +1047,9 @@ local TOUGH_HIT_REF_TTL_SEC = 15
 local TOUGH_HIT_MATCH_MAX_DIST = 10
 local TOUGH_HIT_EXHAUST_FALLBACK_MAX_DIST = 20
 
-local function forceResistedHitStance(zombie)
+local function forceResistedHitStance(zombie, resistKnockback)
     zombie:setKnockedDown(false)
-    zombie:setStaggerBack(true)
+    zombie:setStaggerBack(not resistKnockback)
     pcall(function()
         zombie:setOnFloor(false)
     end)
@@ -1319,6 +1319,8 @@ local function OnWeaponHitCharacter(attacker, target, weapon, damage)
         return
     end
 
+    local moduleClient = RegionManager.ZombieModuleClient
+    local resistKnockback = moduleClient and moduleClient.onWeaponHitReaction(target)
     local modData = target:getModData()
     local toughnessType = modData.Apocalipse_TSY_ToughnessType
     local isKnownTough = toughnessType == "tough"
@@ -1333,14 +1335,17 @@ local function OnWeaponHitCharacter(attacker, target, weapon, damage)
     end
 
     local isToughRegion = isPlayerInToughnessRegion(player)
-    if not isKnownTough and not isToughRegion then
+    local managedModule, hitPending
+    if moduleClient then managedModule, hitPending = moduleClient.getHitModule(target, isKnownTough) end
+    if hitPending then return end
+    if not isKnownTough and not isToughRegion and not managedModule then
         if target:avoidDamage() then
             target:setAvoidDamage(false)
         end
         return
     end
 
-    local targetPID = RegionManager.Shared.GetReliablePID(target)
+    local targetPID = not managedModule and RegionManager.Shared.GetReliablePID(target) or nil
     local zombieID = target:getOnlineID()
     local hitCounter = tonumber(modData.Apocalipse_TSY_ToughnessHitCounter) or 0
     local maxHits = tonumber(modData.Apocalipse_TSY_ToughnessMaxHits) or RegionManager.Shared.DEFAULT_MAX_HITS
@@ -1353,10 +1358,10 @@ local function OnWeaponHitCharacter(attacker, target, weapon, damage)
     -- Provisional shielding should happen only once per zombie when we do not
     -- yet know if it's tough. Known tough zombies still shield on each valid hit.
     local provisionalAlreadyApplied = modData.Apocalipse_TSY_ProvisionalShieldApplied == true
-    local shouldApplyShieldNow = isKnownTough or (not provisionalAlreadyApplied)
+    local shouldApplyShieldNow = managedModule or isKnownTough or (not provisionalAlreadyApplied)
     if shouldApplyShieldNow then
         target:setAvoidDamage(true)
-        forceResistedHitStance(target)
+        forceResistedHitStance(target, resistKnockback)
         if not isKnownTough then
             modData.Apocalipse_TSY_ProvisionalShieldApplied = true
         end
@@ -1367,7 +1372,8 @@ local function OnWeaponHitCharacter(attacker, target, weapon, damage)
         zombieID = zombieID,
         x = target:getX(),
         y = target:getY(),
-        persistentID = targetPID
+        persistentID = targetPID,
+        managedModule = managedModule,
     })
 
     if targetPID then
@@ -1377,7 +1383,7 @@ local function OnWeaponHitCharacter(attacker, target, weapon, damage)
         }
     end
 
-    if not isKnownTough then
+    if not isKnownTough and not managedModule then
         print("Apocalipse_TSY: Provisional tough-hit guard applied in toughness-capable region for pid=" ..
                   tostring(targetPID) .. " onlineID=" .. tostring(zombieID))
     end

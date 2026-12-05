@@ -1,8 +1,11 @@
 # Region map builder (42.18)
 
-The admin panel's New Region and Edit Region buttons open a two-column editor:
-an embedded world map on the left and a scrollable properties form on the right.
-The window fits within the screen. Historical 42.14 UI is unchanged.
+**Painel de Regiões** opens a region list and a shared map for all players. The
+map opens at the local player's position. Selecting a region centers the map
+on its bounds. Admins can create a region or edit a selected one. The region
+list gives way to the existing scrollable properties form while editing. The
+save, create and delete commands return to the region list once the server
+confirms the change. Back returns to the list without submitting changes.
 
 The map uses the same B42 API v3 data, street styling, annotations, and input
 approach as ApocalipseBR-PvPTerritory's FactionMapWidget, without requiring that mod.

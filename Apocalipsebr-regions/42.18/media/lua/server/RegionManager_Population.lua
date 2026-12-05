@@ -88,11 +88,10 @@ local function policy(zone)
         if not finite(b[name]) or b[name] < 0 or b[name] ~= math.floor(b[name]) then return nil end
     end
     if b.maxX < b.minX or b.maxY < b.minY then return nil end
-    local density = number(p.zombiePopulationMaxDensity, C.DefaultMaxDensity, 0, C.MaxDensity)
     local target = math.floor(math.min(p.zombiePopulationTarget, C.MaxTarget))
-    if target <= 0 or density <= 0 then return nil end
+    if target <= 0 then return nil end
     return {
-        target = target, densityLimit = math.ceil(density), z = z, bounds = b,
+        target = target, z = z, bounds = b,
         budget = math.floor(number(p.zombiePopulationBudget, target, 0, C.MaxLifetimeBudget)),
         respawn = p.zombieRespawn == true,
         interval = number(p.zombiePopulationInterval, C.IntervalSeconds, 1, 86400) * 1000
@@ -106,7 +105,6 @@ local function suspend(job, time, reason)
     end
     job.phase, job.nextAt, job.reason = "idle", time + C.RetryMs, reason
     job.search, job.path, job.validated, job.candidate = nil, nil, nil, nil
-    job.densityScan = nil
     job.playerId = nil
 end
 
@@ -139,15 +137,6 @@ local function remember(job, zombie)
     if not regions then regions = setmetatable({}, {__mode="k"}); memberships[zombie] = regions end
     regions[job] = true
     job.count = #job.members
-end
-
-local function invalidate(job, time, reason)
-    -- O(1) release. The reverse index uses weak keys on both levels, so it
-    -- cannot retain this discarded set or its zombie references.
-    job.members, job.positions, job.count = {}, {}, 0
-    job.ready, job.census, job.watch = false, nil, nil
-    job.pruneIndex, job.maintenance = 1, 0
-    suspend(job,time,reason)
 end
 
 function Population.OnZombieDead(zombie)
@@ -189,26 +178,72 @@ local function playerFor(job)
     return p
 end
 
-local function startCoverage(job, phase, time)
-    local b = job.policy.bounds
-    job.cxMin, job.cxMax = math.floor(b.minX / 8), math.floor(b.maxX / 8)
-    job.cyMin, job.cyMax = math.floor(b.minY / 8), math.floor(b.maxY / 8)
-    job.cx, job.cy, job.phase = job.cxMin, job.cyMin, phase
+local function chunkBounds(b, cx, cy)
+    return {minX=math.max(b.minX,cx*8), maxX=math.min(b.maxX,cx*8+7),
+        minY=math.max(b.minY,cy*8), maxY=math.min(b.maxY,cy*8+7)}
 end
 
-local function coverage(job, cell, time)
-    for _ = 1, C.ChunkProbesPerStep do
-        if not cell:getChunkForGridSquare(job.cx * 8, job.cy * 8, job.policy.z) then
-            invalidate(job, time, "missing chunk")
-            return false
+local chunkDirections = {{1,0},{0,1},{-1,0},{0,-1}}
+
+local function enqueueChunk(w, cx, cy, playerId)
+    local id = cx .. ":" .. cy
+    if w.seen[id] then return end
+    w.seen[id] = true
+    w.queue[#w.queue+1] = {cx=cx,cy=cy,id=id,playerId=playerId}
+end
+
+-- Flood only from nearby players through loaded chunks. Individual routes
+-- still need a live square-by-square check before placement.
+local function coverage(job, cell)
+    local w, b = job.watch, job.policy.bounds
+    if not w then
+        w = {playerIndex=0, index=1, queue={}, seen={}, tiles=0, chunks={}, loaded={},
+            minX=job.cxMin-1, maxX=job.cxMax+1, minY=job.cyMin-1, maxY=job.cyMax+1}
+        job.watch = w
+    end
+    if w.playerIndex then
+        local players = getOnlinePlayers()
+        for _ = 1, C.PlayersPerStep do
+            if w.playerIndex >= players:size() then
+                w.playerIndex = nil
+                break
+            end
+            local p = players:get(w.playerIndex)
+            w.playerIndex = w.playerIndex+1
+            if p and not p:isDead() and math.abs(math.floor(p:getZ())-job.policy.z) <= 2
+                and near(b,p:getX(),p:getY(),C.ActivationDistance) then
+                local cx, cy = math.floor(p:getX()/8), math.floor(p:getY()/8)
+                w.minX, w.maxX = math.min(w.minX,cx-1), math.max(w.maxX,cx+1)
+                w.minY, w.maxY = math.min(w.minY,cy-1), math.max(w.maxY,cy+1)
+                enqueueChunk(w,cx,cy,p:getOnlineID())
+            end
         end
-        job.cx = job.cx + 1
-        if job.cx > job.cxMax then job.cx, job.cy = job.cxMin, job.cy + 1 end
-        if job.cy > job.cyMax then
-            return true
+        return
+    end
+    for _ = 1, C.ChunkProbesPerStep do
+        local chunk = w.queue[w.index]
+        if not chunk or w.tiles == job.area then
+            job.loadedChunks, job.loadedTiles, job.loadedSet = w.chunks, w.tiles, w.loaded
+            job.loadedTarget = math.floor(job.policy.target*w.tiles/job.area)
+            job.watch = nil
+            return
+        end
+        w.index = w.index+1
+        local cx, cy = chunk.cx, chunk.cy
+        if cell:getChunkForGridSquare(cx*8,cy*8,job.policy.z) then
+            if cx >= job.cxMin and cx <= job.cxMax and cy >= job.cyMin and cy <= job.cyMax then
+                local part = chunkBounds(b,cx,cy)
+                part.cx, part.cy = cx, cy
+                w.tiles = w.tiles + (part.maxX-part.minX+1)*(part.maxY-part.minY+1)
+                w.chunks[#w.chunks+1] = part
+                w.loaded[chunk.id] = chunk.playerId
+            end
+            for _, d in ipairs(chunkDirections) do
+                local x, y = cx+d[1], cy+d[2]
+                if x >= w.minX and x <= w.maxX and y >= w.minY and y <= w.maxY then enqueueChunk(w,x,y,chunk.playerId) end
+            end
         end
     end
-    return false
 end
 
 local function walkable(square, occupied)
@@ -278,7 +313,6 @@ end
 
 local function nextCandidate(job, time)
     job.search, job.path, job.validated = nil, nil, nil
-    job.densityScan = nil
     job.safetyStart, job.safetyCount = nil, nil
     job.attempts = (job.attempts or 0) + 1
     if job.attempts > C.PlacementAttempts then
@@ -286,7 +320,12 @@ local function nextCandidate(job, time)
         return
     end
     local b = job.policy.bounds
+    if job.loadedTiles < job.area then
+        b = job.loadedChunks[ZombRand(#job.loadedChunks)+1]
+    end
     job.candidate = {x = ZombRand(b.minX, b.maxX + 1), y = ZombRand(b.minY, b.maxY + 1)}
+    local id = math.floor(job.candidate.x/8) .. ":" .. math.floor(job.candidate.y/8)
+    job.playerId = job.loadedSet[id]
     if knownWater(job.candidate.x,job.candidate.y,job.policy.z) then
         -- One random sample per scheduled step, even for all-water regions.
         -- Skip exclusion scans as well as engine queries for known water.
@@ -365,7 +404,7 @@ local function validatePath(job, cell, time)
         job.path = node.parent
         if not job.path then
             job.search = nil
-            job.phase = "density"
+            job.safetyIndex, job.safetyCount, job.phase = 0, nil, "playerSafety"
             return
         end
     end
@@ -373,9 +412,15 @@ end
 
 local function startCensus(job, time)
     local b = job.policy.bounds
+    if not job.scanStarted then
+        job.scanStarted = time
+        job.cxMin, job.cxMax = math.floor(b.minX/8), math.floor(b.maxX/8)
+        job.cyMin, job.cyMax = math.floor(b.minY/8), math.floor(b.maxY/8)
+        job.area = (b.maxX-b.minX+1)*(b.maxY-b.minY+1)
+    end
     -- The rolling square cursor retains no squares or lists. Only the region's
     -- deduplicated members array retains live zombie references.
-    job.census = {cx=job.cxMin,cy=job.cyMin,x=b.minX,y=b.minY,index=0,tiles=0,started=time,lastLog=time}
+    job.census = {chunks=job.loadedChunks,chunkIndex=1,index=0,tiles=0,started=time,lastLog=time}
     if not job.ready then
         job.lastLoggedReason = nil
         RegionManager.Log("Population", job.id .. ": starting initial population bookkeeping, target=" .. job.policy.target)
@@ -383,9 +428,14 @@ local function startCensus(job, time)
 end
 
 local function census(job, cell, time)
-    local scan, b = job.census, job.policy.bounds
+    local scan = job.census
+    scan.chunks = scan.chunks or job.loadedChunks
+    if not scan.chunks or #scan.chunks == 0 then
+        scan.chunks = job.loadedChunks
+        return
+    end
     local tiles, objects, probes = 0, 0, 0
-    local checkedX, checkedY
+    local checked, loaded
     if time-scan.lastLog >= 5000 then
         RegionManager.Log("Population", job.id .. ": population scan progress, tracked " .. #job.members
             .. "/" .. job.policy.target .. ", tiles=" .. scan.tiles .. ", elapsedMs=" .. (time-scan.started))
@@ -394,7 +444,8 @@ local function census(job, cell, time)
     local squareBudget = job.ready and C.MaintenanceSquaresPerStep or C.CensusSquaresPerStep
     local objectBudget = job.ready and C.MaintenanceObjectsPerStep or C.CensusObjectsPerStep
     while tiles < squareBudget do
-        if scan.cy > job.cyMax then
+        local chunk = scan.chunks[scan.chunkIndex]
+        if not chunk then
             if not job.ready then
                 RegionManager.Log("Population", job.id .. ": initial population scan complete, tracked " .. #job.members
                     .. "/" .. job.policy.target .. ", tiles=" .. scan.tiles .. ", elapsedMs=" .. (time-scan.started))
@@ -403,37 +454,37 @@ local function census(job, cell, time)
             startCensus(job,time)
             return
         end
-        if checkedX ~= scan.cx or checkedY ~= scan.cy then
+        if checked ~= chunk then
             if probes >= C.ChunkProbesPerStep then return end
             probes = probes + 1
-            if not cell:getChunkForGridSquare(scan.cx*8,scan.cy*8,job.policy.z) then
-                invalidate(job,time,"missing chunk"); return
-            end
-            checkedX, checkedY = scan.cx, scan.cy
+            local id = chunk.cx .. ":" .. chunk.cy
+            loaded = job.loadedSet[id] and cell:getChunkForGridSquare(chunk.cx*8,chunk.cy*8,job.policy.z) ~= nil
+            checked = chunk
         end
-        local square = squareAt(cell,scan.x,scan.y,job.policy.z)
-        local list = square and square:getMovingObjects()
-        -- Freeze only this tile's upper index, so arrivals cannot keep extending
-        -- a crowded tile forever. Shrinkage/movement is accepted approximation.
-        if not scan.limit then scan.limit = list and list:size() or 0 end
-        tiles = tiles + 1
-        while list and scan.index < math.min(scan.limit,list:size()) do
-            if objects >= objectBudget then return end
-            local zombie = list:get(scan.index)
-            scan.index = scan.index + 1
-            objects = objects + 1
-            remember(job,zombie)
-        end
-        scan.tiles, scan.index = scan.tiles + 1, 0
-        scan.limit = nil
-        scan.x = scan.x + 1
-        if scan.x > math.min(b.maxX,scan.cx*8+7) then
-            scan.x, scan.y = math.max(b.minX,scan.cx*8), scan.y+1
-            if scan.y > math.min(b.maxY,scan.cy*8+7) then
-                scan.cx = scan.cx + 1
-                if scan.cx > job.cxMax then scan.cx, scan.cy = job.cxMin, scan.cy+1 end
-                scan.x, scan.y = math.max(b.minX,scan.cx*8), math.max(b.minY,scan.cy*8)
+        local advanceChunk = not loaded
+        if loaded then
+            scan.x, scan.y = scan.x or chunk.minX, scan.y or chunk.minY
+            local square = squareAt(cell,scan.x,scan.y,job.policy.z)
+            local list = square and square:getMovingObjects()
+            -- Freeze this tile's upper index so arrivals cannot extend the work.
+            if not scan.limit then scan.limit = list and list:size() or 0 end
+            tiles = tiles + 1
+            while list and scan.index < math.min(scan.limit,list:size()) do
+                if objects >= objectBudget then return end
+                remember(job,list:get(scan.index))
+                scan.index, objects = scan.index+1, objects+1
             end
+            scan.tiles = scan.tiles + 1
+            scan.x = scan.x + 1
+            if scan.x > chunk.maxX then
+                scan.x, scan.y = chunk.minX, scan.y+1
+                advanceChunk = scan.y > chunk.maxY
+            end
+        end
+        scan.index, scan.limit = 0, nil
+        if advanceChunk then
+            scan.chunkIndex = scan.chunkIndex + 1
+            scan.x, scan.y = nil, nil
         end
     end
 end
@@ -441,18 +492,7 @@ end
 local function maintain(job, cell, time)
     job.maintenance = (job.maintenance or 0) % 3 + 1
     if job.maintenance == 1 then
-        -- Independent rolling chunk watcher: it advances even while placement
-        -- is idle, target is met, or the lifetime spawn allowance is exhausted.
-        local w = job.watch or {cx=job.cxMin,cy=job.cyMin}
-        job.watch = w
-        for _ = 1, C.ChunkProbesPerStep do
-            if not cell:getChunkForGridSquare(w.cx*8,w.cy*8,job.policy.z) then
-                invalidate(job,time,"missing chunk"); return
-            end
-            w.cx = w.cx + 1
-            if w.cx > job.cxMax then w.cx, w.cy = job.cxMin, w.cy+1 end
-            if w.cy > job.cyMax then w.cx, w.cy = job.cxMin, job.cyMin; return end
-        end
+        coverage(job,cell)
     elseif job.maintenance == 2 then
         for _ = 1, math.min(C.MembersPerStep,#job.members) do
             local index = job.pruneIndex or 1
@@ -469,7 +509,9 @@ local function maintain(job, cell, time)
                 and contains(job.policy.bounds,math.floor(zombie:getX()),math.floor(zombie:getY()))
             if valid then
                 local square = zombie:getCurrentSquare()
-                valid = square ~= nil and cell:getGridSquare(square:getX(),square:getY(),square:getZ()) == square
+                local chunkId = square and math.floor(square:getX()/8) .. ":" .. math.floor(square:getY()/8)
+                valid = square ~= nil and (not job.loadedSet or job.loadedSet[chunkId])
+                    and cell:getGridSquare(square:getX(),square:getY(),square:getZ()) == square
             end
             if valid then job.pruneIndex = index+1
             else removeMember(job,zombie); job.pruneIndex = index end
@@ -479,61 +521,16 @@ local function maintain(job, cell, time)
     end
 end
 
-local function checkDensity(job, cell, time)
-    local scan, b, c = job.densityScan, job.policy.bounds, job.candidate
-    local z = job.policy.z
-    -- Check the candidate block directly, including tiles the regional census
-    -- has yet to visit. Retry if another placement ran during the check.
-    if not scan or scan.lastSpawn ~= lastSpawn then
-        local minX = b.minX + math.floor((c.x-b.minX)/10)*10
-        local minY = b.minY + math.floor((c.y-b.minY)/10)*10
-        scan = {x=minX,y=minY,minX=minX,maxX=math.min(b.maxX,minX+9),maxY=math.min(b.maxY,minY+9),
-            index=0,count=0,seen={},lastSpawn=lastSpawn}
-        job.densityScan = scan
-    end
-    local objects, probes, chunks = 0, 0, {}
-    for _ = 1, C.CensusSquaresPerStep do
-        local cx, cy = math.floor(scan.x/8)*8, math.floor(scan.y/8)*8
-        local chunk = key(cx,cy,z)
-        if not chunks[chunk] then
-            if probes >= C.ChunkProbesPerStep then return end
-            probes = probes + 1
-            if not cell:getChunkForGridSquare(cx,cy,z) then invalidate(job,time,"missing chunk"); return end
-            chunks[chunk] = true
-        end
-        local square = cell:getGridSquare(scan.x,scan.y,z)
-        local list = square and square:getMovingObjects()
-        if not scan.limit then scan.limit = list and list:size() or 0 end
-        while list and scan.index < math.min(scan.limit,list:size()) do
-            if objects >= C.CensusObjectsPerStep then return end
-            local zombie = list:get(scan.index)
-            scan.index, objects = scan.index+1, objects+1
-            if zombie and instanceof(zombie,"IsoZombie") and not zombie:isDead() and not scan.seen[zombie] then
-                remember(job,zombie)
-                scan.seen[zombie], scan.count = true, scan.count+1
-                if scan.count >= job.policy.densityLimit then nextCandidate(job,time); return end
-            end
-        end
-        scan.index, scan.limit = 0, nil
-        scan.x = scan.x+1
-        if scan.x > scan.maxX then scan.x, scan.y = scan.minX, scan.y+1 end
-        if scan.y > scan.maxY then
-            job.safetyStart, job.safetyIndex, job.phase = nil, 0, "playerSafety"
-            return
-        end
-    end
-end
-
 local function spawn(job, cell, p, time)
+    if #job.members >= job.loadedTarget then return end
     if not job.validated[key(math.floor(p:getX()),math.floor(p:getY()),math.floor(p:getZ()))] then
         suspend(job,time,"walking anchor expired"); return
     end
-    if job.densityScan.lastSpawn ~= lastSpawn then job.phase = "density"; return end
     local c, z = job.candidate, job.policy.z
     local dx,dy = p:getX()-c.x,p:getY()-c.y
     if dx*dx+dy*dy < C.MinPlayerDistance*C.MinPlayerDistance then nextCandidate(job,time); return end
     local square = squareAt(cell,c.x,c.y,z)
-    if not cell:getChunkForGridSquare(c.x,c.y,z) then invalidate(job,time,"missing chunk"); return end
+    if not cell:getChunkForGridSquare(c.x,c.y,z) then nextCandidate(job,time); return end
     if not spawnable(square) or SafeHouse.isSafeHouse(square,nil,false) then nextCandidate(job,time); return end
     local data = saved.regions[job.id]
     if data.issued >= job.policy.budget or (not job.policy.respawn and data.completed) then
@@ -562,13 +559,16 @@ local function step(job, cell, time)
     -- A false return frees this turn for the initial census.
     if time < job.nextAt then return false end
     local data = saved.regions[job.id]
-    if job.census and #job.members >= job.policy.target then
-        if not job.policy.respawn then data.completed = true end
-        suspend(job,time,"target met")
-        return false
+    if job.loadedTarget then
+        if #job.members >= job.policy.target and not job.policy.respawn
+            and job.loadedTarget == job.policy.target then data.completed = true end
+        if job.loadedTarget == 0 or #job.members >= job.loadedTarget then
+            if job.phase ~= "idle" then suspend(job,time,"loaded target met") end
+            return false
+        end
     end
     if job.phase == "idle" then
-        if job.census and (data.issued >= job.policy.budget or (not job.policy.respawn and data.completed)
+        if job.census and (not job.loadedTarget or data.issued >= job.policy.budget or (not job.policy.respawn and data.completed)
             or (data.nextAt or 0) > time) then return false end
         job.phase, job.playerIndex, job.playerId = "players", 0, nil
     end
@@ -578,7 +578,7 @@ local function step(job, cell, time)
             if job.playerIndex >= players:size() then
                 if job.playerId then
                     if job.census then job.attempts = 0; nextCandidate(job,time)
-                    else startCoverage(job,"coverage",time) end
+                    else startCensus(job,time); job.phase = "idle" end
                 else suspend(job,time,"no relevant player") end
                 return
             end
@@ -591,21 +591,13 @@ local function step(job, cell, time)
         end
         return
     end
+    if job.phase == "candidate" then nextCandidate(job,time); return end
     local p = playerFor(job)
     if not p then
-        if job.census then suspend(job,time,"player left")
-        else invalidate(job,time,"player left") end
+        suspend(job,time,"player left")
         return
     end
-    if job.phase == "coverage" then
-        if coverage(job,cell,time) then job.phase, job.settleUntil = "settling", time + C.SettleMs end
-    elseif job.phase == "settling" then
-        if time >= job.settleUntil then
-            startCensus(job,time)
-            job.phase = "idle"
-        end
-    elseif job.phase == "candidate" then nextCandidate(job,time)
-    elseif job.phase == "exclusions" then
+    if job.phase == "exclusions" then
         for _ = 1, C.ZonesPerStep do
             local id, zone = job.exclusionCursor()
             if not id then
@@ -624,9 +616,8 @@ local function step(job, cell, time)
     elseif job.phase == "search" then search(job,cell,p,time)
     elseif job.phase == "validatePath" then
         validatePath(job,cell,time)
-    elseif job.phase == "density" then
-        checkDensity(job,cell,time)
     elseif job.phase == "playerSafety" then
+        if time < job.scanStarted + C.FirstSpawnDelayMs then return false end
         local players = getOnlinePlayers()
         if not job.safetyStart then job.safetyStart, job.safetyCount = time, players:size() end
         if job.safetyCount ~= players:size() then
@@ -691,8 +682,7 @@ function Population.Tick()
         if job.census then
             job.monitorTurn = not job.monitorTurn
             if job.monitorTurn then
-                if job.ready then maintain(job,cell,time)
-                else census(job,cell,time) end
+                maintain(job,cell,time)
                 return
             end
         end
@@ -707,6 +697,7 @@ function Population.GetStatus(id)
             return {phase=job.phase,reason=job.reason,target=job.policy.target,
                 issued=saved.regions[id].issued,budget=job.policy.budget,observed=#job.members,
                 ready=job.ready,maintenancePhase=job.maintenance,
+                loadedTarget=job.loadedTarget,loadedTiles=job.loadedTiles,scanStarted=job.scanStarted,
                 censusTiles=job.census and job.census.tiles,
                 censusElapsedMs=job.census and (now()-job.census.started),
                 cachedWaterTiles=saved.waterCount,searchNodes=job.search and job.search.size,

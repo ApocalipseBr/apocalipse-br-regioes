@@ -9,7 +9,7 @@ Custom region management for Project Zomboid multiplayer servers. Divides the ga
 
 Latest-version regional zombie population additions are documented in
 [Zombie population control](docs/zombie-population.md): explicit count targets
-clamped by a density ceiling, incremental server coverage/counting/walking
+scaled by loaded chunk coverage, incremental server census and walking
 checks, and persisted spawn budgets. Regions opt in with
 `zombiePopulationTarget` in `customProperties`.
 
@@ -105,7 +105,6 @@ Every region is a **2D axis-aligned rectangle** defined by two opposite corner c
     categories  = {"PVP", "SPRINTERS"},    -- Category keys (see §2.2)
     customProperties = {                   -- Overrides category defaults
         zombieSpeed    = 3,
-        zombieDensity  = 5.0,
         pvpEnabled     = true,
         sprinterChance = 100,
         message        = "Hostile territory!"
@@ -126,7 +125,7 @@ Each region references one or more **category keys**. Categories provide default
 | `SHAMBLERS` | Orange color, announce on enter/exit |
 | `SAFEZONE` | `pvpEnabled=false`, `noZombies=true`, green color |
 | `LOOTBONUS` | `lootModifier=1.5`, blue color |
-| `DEADZONE` | `zombieDensity=3.0`, `zombieRespawn=true`, purple color |
+| `DEADZONE` | `zombieRespawn=true`, purple color |
 | `CUSTOM` | Grey color, no announcements |
 | `AUTOSAFE` | Auto-generated safe zone, `pvpEnabled=false`, cyan color |
 
@@ -452,12 +451,15 @@ Default `maxHits = 2` (configurable per-region or per-module, range 1-99).
 
 **File:** `RegionManager_ZombieModules.lua` (shared)
 
-External mods register special zombie types by outfit name. When the `ConfirmZombie` pipeline encounters a matched outfit, it uses **guaranteed stat overrides** instead of probabilistic region rolling.
+External mods register special zombie types by outfit name on both server and client. Reserve those outfits for the module. The server uses the registered rules before the ordinary regional roll when it recognizes a managed zombie.
 
 ```lua
 RegionManager.ZombieModules.register({
     id = "nemesis",
     outfitNames = {"Nemesis"},          -- Outfit trigger(s)
+    protectFirstHit = true,             -- Opt in to first-hit protection during boss sync
+    resistKnockback = true,
+    knockbackResistanceChance = 75,     -- Percent chance per weapon hit
     stats = {                           -- Guaranteed properties (no RNG)
         isSprinter = true,
         isTough = true,
@@ -484,13 +486,17 @@ RegionManager.ZombieModules.register({
 })
 ```
 
-**Lookup:** `_registry[outfitName]` → O(1) outfit-based lookup. `_byId[moduleId]` → O(1) ID-based lookup.
+Use `getByOutfit(outfitName)` to resolve a module. A server-side spawner that converts a live zombie should set its persistent outfit and then call `attachServerZombie(zombie, moduleDef, outfitName, previousPID, previousOutfitID)`. The last two arguments are optional and support conversions visible to existing clients. Regiões queues the nearby announcement until the online ID is available. Module state, including the armor hit counter, belongs to the individual boss and survives chunk recreation.
+
+Modules can supply `onServerAttach(zombie, outfitName)` for custom state on conversion and server recreation, and `onClientAttach(zombie, outfitName)` for custom state on first sync or an ownership repair. Make both callbacks safe to repeat. Ordinary armor updates do not run the callbacks.
+
+Set `resistKnockback = true` to enable resistance. At `0` percent the zombie reacts normally, and at `100` percent every eligible hit resists the reaction. Enabled modules default to `100` percent when the chance is omitted. Resistance applies to standing zombies hit by the local player and uses the existing damage and armor rules.
 
 ### 7.2 Client-Side Module Engine
 
 **File:** `RegionManager_ZombieModuleClient.lua`
 
-After `ConfirmZombie` with a module ID (`args.m`), the client initializes tracking for that zombie:
+When a client loads a registered outfit, it requests the server's current module and armor state. Clients can also receive that state from the server's nearby announcement. If `protectFirstHit` is enabled, an unsynced attack is shielded once and reported through the regular toughness command. Regiões attaches client behavior to the live zombie and sets `Apocalipse_TSY_IsModuleZombie` for sprinter scream suppression. Managed client behavior includes:
 
 - **Theme music** - Distance-based start/stop with gradual fade-out (180 ticks ≈ 3 seconds)
 - **Detection sound** - One-shot announcement when player first approaches
@@ -498,7 +504,7 @@ After `ConfirmZombie` with a module ID (`args.m`), the client initializes tracki
 - **Hit sounds** - Chance-based sound on `OnWeaponHitCharacter`
 - **Vanilla suppression** - Stops `ZombieVoiceSprinting`, `ZombieVoice`, `MaleZombieVoice`, `FemaleZombieVoice` every tick
 - **AI redirect** - If `redirectToPlayer` is set and the zombie is locally owned, periodically calls `zombie:pathToLocationF()` toward the player
-- **Boss health** - Sets `zombie:setHealth(bossHealth)` if module defines it
+- **Boss health** - The server initializes the configured health for new bosses and sends their current state
 
 Theme fade-outs are decoupled from zombie lifecycle - they finish even after the zombie dies.
 

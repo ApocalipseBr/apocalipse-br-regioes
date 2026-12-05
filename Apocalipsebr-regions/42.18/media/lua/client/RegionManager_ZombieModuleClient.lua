@@ -6,8 +6,8 @@
 -- confirmZombie pipeline.
 --
 -- Zombies are tracked by onlineID after the server confirms them with a
--- module ID (args.m in the ConfirmZombie payload). This file does NOT scan
--- all zombies - it only operates on explicitly initialized zombies.
+-- module ID (args.m in the ConfirmZombie payload). Vaults use the same
+-- update hook for every sprinter.
 -- ============================================================================
 if isServer() then
     return
@@ -16,6 +16,7 @@ end
 require "RegionManager_Config"
 require "RegionManager_ZombieModules"
 require "RegionManager_ZombieShared"
+local ZombieVault = require "RegionManager_ZombieVault"
 
 -- Debug logging gate. Set via sandbox RegionManager.DebugMode; cached at boot
 -- so the per-tick hot paths don't pay SandboxVars lookup cost on every call.
@@ -29,8 +30,15 @@ Events.OnGameBoot.Add(refreshDebugFlag)
 
 RegionManager.ZombieModuleClient = RegionManager.ZombieModuleClient or {}
 
--- Tracked module zombies: [onlineID] = { moduleDef, state... }
+-- Live object identity for hot paths. The PID is retained for network requests.
 local trackedZombies = {}
+local managedByID = setmetatable({}, { __mode = "v" })
+local discoveries = {}
+local pendingStates = {}
+local resistedHits = {}
+local DISCOVERY_INTERVAL = 15
+local REQUEST_INTERVAL_MS = 1500
+local DISCOVERY_TIMEOUT_MS = 12000
 local tickCounter = 0
 local ZOMBIE_UPDATE_INTERVAL_TICKS = 35
 
@@ -67,16 +75,91 @@ local function outfitMatchesModule(zombie, moduleDef)
     if modData.Apocalipse_TSY_ForceModuleId == moduleDef.id then
         return true
     end
-    local outfit = zombie:getOutfitName()
-    if not outfit then
-        return false
-    end
-    for _, name in ipairs(moduleDef.outfitNames) do
-        if outfit == name then
-            return true
+    return RegionManager.ZombieModules.getByOutfit(zombie:getOutfitName()) == moduleDef
+end
+
+--- Move the active theme to the fade queue, which outlives zombie tracking.
+local function beginThemeFadeOut(data)
+    if not data.themePlaying then return end
+    table.insert(fadingThemes, {
+        emitter = data.themeEmitter,
+        instance = data.themeInstance,
+        volume = 1.0
+    })
+    data.themePlaying = false
+    data.themeInstance = nil
+    data.themeEmitter = nil
+end
+
+local function applyVoicePrefix(zombie, data, prefix)
+    local descriptor = zombie:getDescriptor()
+    if not descriptor then return end
+
+    local voice = descriptor:getVoicePrefix()
+    local hurt = zombie:getHurtSound()
+    local replacementHurt = prefix .. "Hurt"
+    if voice == prefix and hurt == replacementHurt then return end
+
+    local emitter = zombie:getEmitter()
+    if voice ~= prefix then
+        data.previousVoicePrefix = voice or false
+        if emitter then
+            emitter:stopSoundByName(zombie:getVoiceSoundName())
+            emitter:stopSoundByName(zombie:getBiteSoundName())
         end
+        descriptor:setVoicePrefix(prefix)
     end
-    return false
+    if hurt ~= replacementHurt then
+        data.previousHurtSound = hurt or false
+        if emitter and hurt and hurt ~= "" then emitter:stopSoundByName(hurt) end
+        zombie:setHurtSound(replacementHurt)
+    end
+    data.appliedVoicePrefix = prefix
+end
+
+local function restoreVoicePrefix(zombie, data)
+    local prefix = data.appliedVoicePrefix
+    if not prefix then return end
+
+    local descriptor = zombie:getDescriptor()
+    local emitter = zombie:getEmitter()
+    if descriptor and data.previousVoicePrefix ~= nil and descriptor:getVoicePrefix() == prefix then
+        if emitter then
+            emitter:stopSoundByName(zombie:getVoiceSoundName())
+            emitter:stopSoundByName(zombie:getBiteSoundName())
+        end
+        descriptor:setVoicePrefix(data.previousVoicePrefix or nil)
+    end
+    local replacementHurt = prefix .. "Hurt"
+    if data.previousHurtSound ~= nil and zombie:getHurtSound() == replacementHurt then
+        if emitter then emitter:stopSoundByName(replacementHurt) end
+        zombie:setHurtSound(data.previousHurtSound or nil)
+    end
+end
+
+local hitSubscribers = 0
+local function dispatchModuleHit(zombie, attacker, bodyPart, weapon)
+    local data = trackedZombies[zombie]
+    local callback = data and data.onlineID == zombie:getOnlineID() and data.moduleDef.onHitZombie
+    if callback then
+        local ok, err = pcall(callback, zombie, attacker, bodyPart, weapon)
+        if not ok then print("RegionManager.ZombieModules: " .. data.moduleDef.id .. " onHitZombie: " .. tostring(err)) end
+    end
+end
+
+local function removeTrackedZombie(zombie, data)
+    restoreVoicePrefix(zombie, data)
+    beginThemeFadeOut(data)
+    trackedZombies[zombie] = nil
+    if data.moduleDef.onHitZombie then
+        hitSubscribers = hitSubscribers - 1
+        if hitSubscribers == 0 then Events.OnHitZombie.Remove(dispatchModuleHit) end
+    end
+    if data.moduleDef.onClientDetach then
+        local ok, err = pcall(data.moduleDef.onClientDetach, zombie)
+        if not ok then print("RegionManager.ZombieModules: " .. data.moduleDef.id .. " onClientDetach: " .. tostring(err)) end
+    end
+    if managedByID[data.onlineID] == zombie then managedByID[data.onlineID] = nil end
 end
 
 --- Initialize tracking for a module zombie after ConfirmZombie.
@@ -101,7 +184,13 @@ function RegionManager.ZombieModuleClient.initZombie(zombie, moduleId, opts)
         return
     end
 
+    local modData = zombie:getModData()
+    modData.Apocalipse_TSY_IsModuleZombie = true
     local id = RegionManager.Shared.GetReliablePID(zombie)
+    local onlineID = zombie:getOnlineID()
+    local previous = trackedZombies[zombie]
+    if previous then removeTrackedZombie(zombie, previous) end
+    if onlineID >= 0 then managedByID[onlineID] = zombie end
 
     -- Build periodic sound state (one timer per periodic entry)
     local periodicState = {}
@@ -113,12 +202,10 @@ function RegionManager.ZombieModuleClient.initZombie(zombie, moduleId, opts)
         end
     end
 
-    trackedZombies[id] = {
-        -- zombieRef lets onTick iterate trackedZombies directly instead of
-        -- scanning the full cell zombie list every 30 ticks. The ref is
-        -- refreshed here on every initZombie call and checked for liveness
-        -- at use sites (ownership transfer, chunk unload).
-        zombieRef = zombie,
+    local data = {
+        pid = id,
+        onlineID = onlineID,
+        localOwner = zombie:isLocal(),
         moduleDef = moduleDef,
         themePlaying = false,
         themeInstance = nil,
@@ -133,6 +220,14 @@ function RegionManager.ZombieModuleClient.initZombie(zombie, moduleId, opts)
         cachedSmashWindow = nil,
         cachedSmashDoor = nil
     }
+    trackedZombies[zombie] = data
+    if moduleDef.onHitZombie then
+        if hitSubscribers == 0 then Events.OnHitZombie.Add(dispatchModuleHit) end
+        hitSubscribers = hitSubscribers + 1
+    end
+    if moduleDef.sounds and moduleDef.sounds.voicePrefix then
+        applyVoicePrefix(zombie, data, moduleDef.sounds.voicePrefix)
+    end
 end
 
 --- Remove a tracked entry by reliable PID.
@@ -144,9 +239,143 @@ function RegionManager.ZombieModuleClient.clearTrackedByPID(pid)
     if not pid then
         return
     end
-    if trackedZombies[pid] then
-        trackedZombies[pid] = nil
+    for zombie, data in pairs(trackedZombies) do
+        if data.pid == pid then
+            removeTrackedZombie(zombie, data)
+            zombie:getModData().Apocalipse_TSY_IsModuleZombie = nil
+        end
     end
+end
+
+local function getDiscovery(zombie)
+    local entry = discoveries[zombie]
+    if not entry then
+        entry = { expires = getTimestampMs() + DISCOVERY_TIMEOUT_MS }
+        discoveries[zombie] = entry
+    end
+    return entry
+end
+
+local function requestManagedState(zombie, moduleDef, entry)
+    local onlineID, now = zombie:getOnlineID(), getTimestampMs()
+    if onlineID < 0 or now < (entry.nextRequest or 0) then return end
+    local player = getPlayer()
+    if not player then return end
+    entry.nextRequest = now + REQUEST_INTERVAL_MS
+    managedByID[onlineID] = zombie
+    sendClientCommand(player, "Apocalipse_TSY", "RequestManagedZombie", {
+        zombieID = onlineID,
+        managedModule = moduleDef.id,
+    })
+end
+
+local function findManagedTarget(args, searchNearby)
+    local cached = managedByID[args.z]
+    local square = cached and cached:getSquare()
+    if square and cached:getOnlineID() == args.z and not cached:isDead()
+        and square:getMovingObjects():contains(cached) then return cached end
+    if not searchNearby or args.hitUpdate then return end
+    local cell = getCell()
+    if not cell then return end
+    local x, y = math.floor(args.x), math.floor(args.y)
+    for dx = -2, 2 do
+        for dy = -2, 2 do
+            local square = cell:getGridSquare(x + dx, y + dy, args.level)
+            local objects = square and square:getMovingObjects()
+            if objects then
+                for i = 0, objects:size() - 1 do
+                    local zombie = objects:get(i)
+                    if instanceof(zombie, "IsoZombie") and zombie:getOnlineID() == args.z and not zombie:isDead() then
+                        return zombie
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function applyManagedState(args, searchNearby)
+    local moduleDef = RegionManager.ZombieModules.getById(args.m)
+    if not moduleDef or RegionManager.ZombieModules.getByOutfit(args.outfit) ~= moduleDef
+        or not args.z or not args.pid or not args.x or not args.y or not args.level or not args.outfitID then return end
+    local zombie = findManagedTarget(args, searchNearby)
+    if not zombie then return false end
+    local tracked = trackedZombies[zombie]
+    local sameBoss = tracked and tracked.pid == args.pid and tracked.onlineID == args.z
+    local outfitID = RegionManager.ZombieModules.outfitIdentity(zombie:getPersistentOutfitID())
+    if not sameBoss and outfitID ~= RegionManager.ZombieModules.outfitIdentity(args.outfitID)
+        and (not args.previousOutfitID or outfitID ~= RegionManager.ZombieModules.outfitIdentity(args.previousOutfitID)) then
+        return false
+    end
+
+    local properties = RegionManager.Shared.DecodePayload(args.r, args.z, args.maxHits)
+    if not properties then return end
+    local flags = zombie:getModData()
+    local previousHits = sameBoss and flags.Apocalipse_TSY_ToughnessHitCounter or 0
+    local hitCounter = math.max(previousHits or 0, args.hitCounter or 0)
+    local discovery = discoveries[zombie]
+    local reapply = not sameBoss or (discovery and discovery.reapply)
+    if reapply then
+        if not moduleDef.externalCombat then
+            local health = zombie:getHealth()
+            properties.moduleId = moduleDef.id
+            RegionManager.Shared.ServerSideProperties(zombie, properties, getSandboxOptions())
+            if zombie:isLocal() then
+                if properties.isSprinter and zombie:getSpeedType() ~= 1 then
+                    zombie:doSprinter()
+                elseif properties.isShambler and zombie:getSpeedType() ~= 3 then
+                    zombie:doShambler()
+                end
+            end
+            zombie:setHealth((not sameBoss and args.health) or health)
+        end
+        if zombie:getOutfitName() ~= args.outfit or
+            RegionManager.ZombieModules.outfitIdentity(zombie:getPersistentOutfitID()) ~=
+                RegionManager.ZombieModules.outfitIdentity(args.outfitID) then
+            -- Choose the server's exact persistent outfit, including its variant.
+            zombie:dressInPersistentOutfitID(args.outfitID)
+            zombie:resetModelNextFrame()
+        end
+        flags = zombie:getModData()
+        flags.Apocalipse_TSY_AssignedPID = args.pid
+        flags.Apocalipse_TSY_ForceModuleId = moduleDef.id
+        flags.Apocalipse_TSY_CachedPayload = args.r
+        flags.Apocalipse_TSY_CachedMaxHits = args.maxHits
+        if not sameBoss then
+            RegionManager.ZombieModuleClient.initZombie(zombie, moduleDef.id, { expectedOutfit = args.outfit })
+        end
+    end
+    if properties.isTough then
+        local exhausted = hitCounter >= properties.maxHits
+        flags.Apocalipse_TSY_ToughnessType = exhausted and "exhausted" or "tough"
+        flags.Apocalipse_TSY_ToughnessHitCounter = hitCounter
+        flags.Apocalipse_TSY_ToughnessMaxHits = properties.maxHits
+        if exhausted then zombie:setAvoidDamage(false) end
+    end
+    flags.Apocalipse_TSY_IsModuleZombie = true
+    discoveries[zombie] = nil
+    if reapply and moduleDef.onClientAttach then
+        local ok, err = pcall(moduleDef.onClientAttach, zombie, args.outfit)
+        if not ok then print("RegionManager.ZombieModules: " .. moduleDef.id .. " onClientAttach: " .. tostring(err)) end
+    end
+    return true
+end
+
+-- The shared hit hook already has the live target; no cell scan is needed.
+function RegionManager.ZombieModuleClient.getHitModule(zombie, isKnownTough)
+    local tracked = trackedZombies[zombie]
+    if tracked and isKnownTough then return tracked.moduleDef.id end
+    if not RegionManager.ZombieModules.hasRegisteredOutfits() then return end
+    local moduleDef = RegionManager.ZombieModules.getByOutfit(zombie:getOutfitName())
+    if not moduleDef or not moduleDef.protectFirstHit or zombie:getOnlineID() < 0 then return end
+    local entry = getDiscovery(zombie)
+    managedByID[zombie:getOnlineID()] = zombie
+    zombie:getModData().Apocalipse_TSY_IsModuleZombie = true
+    -- The first hit itself doubles as the sync request. Discovery can retry if it is lost.
+    if entry.hitSent then return moduleDef.id, true end
+    entry.hitSent = true
+    entry.nextRequest = getTimestampMs() + REQUEST_INTERVAL_MS
+    return moduleDef.id
 end
 
 -- ============================================================================
@@ -157,6 +386,10 @@ local function suppressVanillaSounds(zombie)
     local emitter = zombie:getEmitter()
     if not emitter then
         return
+    end
+    local voice = zombie:getVoiceSoundName()
+    if emitter:isPlaying(voice) then
+        emitter:stopSoundByName(voice)
     end
     for _, soundName in ipairs(VANILLA_VOICE_SOUNDS) do
         if emitter:isPlaying(soundName) then
@@ -176,30 +409,15 @@ local function startTheme(zombie, data)
 
     local emitter = zombie:getEmitter()
     if emitter then
-        data.themeInstance = emitter:playSound(sounds.theme.name)
-        data.themePlaying = true
-        data.themeEmitter = emitter
+        -- Each listener tracks its own theme. playSound broadcasts an extra
+        -- instance to nearby clients outside this tracking.
+        local instance = emitter:playSoundImpl(sounds.theme.name, nil)
+        if instance and instance ~= 0 then
+            data.themeInstance = instance
+            data.themePlaying = true
+            data.themeEmitter = emitter
+        end
     end
-end
-
---- Begin a gradual fade-out of the theme music instead of stopping abruptly.
---- The emitter + instance are moved to the fadingThemes list so the fade
---- continues even after the zombie dies or goes out of range.
-local function beginThemeFadeOut(zombie, data)
-    if not data.themePlaying then
-        return
-    end
-    -- Move to fading list
-    if data.themeEmitter and data.themeInstance then
-        table.insert(fadingThemes, {
-            emitter = data.themeEmitter,
-            instance = data.themeInstance,
-            volume = 1.0
-        })
-    end
-    data.themePlaying = false
-    data.themeInstance = nil
-    data.themeEmitter = nil
 end
 
 --- Process all active fade-outs. Called once per tick.
@@ -208,22 +426,12 @@ local function tickFadingThemes()
     while i <= #fadingThemes do
         local entry = fadingThemes[i]
         entry.volume = entry.volume - FADE_STEP
-        if entry.volume <= 0 then
-            -- Fade complete: stop sound and remove entry
-            local ok, _ = pcall(entry.emitter.stopSound, entry.emitter, entry.instance)
-            -- Swap-remove for O(1) deletion
+        if entry.volume > 0 and pcall(entry.emitter.setVolume, entry.emitter, entry.instance, entry.volume) then
+            i = i + 1
+        else
+            pcall(entry.emitter.stopSoundLocal, entry.emitter, entry.instance)
             fadingThemes[i] = fadingThemes[#fadingThemes]
             fadingThemes[#fadingThemes] = nil
-        else
-            -- Reduce volume
-            local ok, _ = pcall(entry.emitter.setVolume, entry.emitter, entry.instance, entry.volume)
-            if not ok then
-                -- Emitter became invalid (zombie removed from world), drop it
-                fadingThemes[i] = fadingThemes[#fadingThemes]
-                fadingThemes[#fadingThemes] = nil
-            else
-                i = i + 1
-            end
         end
     end
 end
@@ -417,7 +625,7 @@ local function findAdjacentObstacle(zombie)
 end
 
 -- ============================================================================
--- OnZombieUpdate - process tracked module zombies only
+-- OnZombieUpdate - vaults for sprinters and behavior for tracked modules
 -- ============================================================================
 
 local function onZombieUpdate(zombie)
@@ -425,23 +633,24 @@ local function onZombieUpdate(zombie)
         return
     end
 
-    local id = RegionManager.Shared.GetReliablePID(zombie)
-    local data = trackedZombies[id]
+    local data = trackedZombies[zombie]
+    if data and data.moduleDef.externalCombat then return end
+    local vaulting = ZombieVault.update(zombie, tickCounter)
     if not data then
         return
     end
+    local id = data.pid
 
     -- Dead zombie: fade out theme and clean up
     if zombie:isDead() then
-        beginThemeFadeOut(zombie, data)
-        trackedZombies[id] = nil
+        removeTrackedZombie(zombie, data)
         return
     end
 
     -- Validate outfit still matches the module (guards against recycled onlineIDs)
     if not outfitMatchesModule(zombie, data.moduleDef) then
-        beginThemeFadeOut(zombie, data)
-        trackedZombies[id] = nil
+        removeTrackedZombie(zombie, data)
+        zombie:getModData().Apocalipse_TSY_IsModuleZombie = nil
         return
     end
 
@@ -512,6 +721,10 @@ local function onZombieUpdate(zombie)
         end
     end
 
+    if sounds.voicePrefix then
+        applyVoicePrefix(zombie, data, sounds.voicePrefix)
+    end
+
     local player = getPlayer()
     if not player or player:isDead() then
         return
@@ -522,12 +735,12 @@ local function onZombieUpdate(zombie)
 
     -- Out of detection range: fade out sounds, don't remove tracking
     if distSq > detectionSq then
-        beginThemeFadeOut(zombie, data)
+        beginThemeFadeOut(data)
         return
     end
 
-    -- Suppress vanilla voice sounds every tick for this zombie
-    if sounds.suppressVanilla then
+    -- Modules without a replacement prefix can still stop the regular voice.
+    if sounds.suppressVanilla and not sounds.voicePrefix then
         suppressVanillaSounds(zombie)
     end
 
@@ -545,7 +758,7 @@ local function onZombieUpdate(zombie)
         if distSq <= (themeRange * themeRange) then
             startTheme(zombie, data)
         else
-            beginThemeFadeOut(zombie, data)
+            beginThemeFadeOut(data)
         end
     end
 
@@ -553,7 +766,7 @@ local function onZombieUpdate(zombie)
     playPeriodicSounds(zombie, data)
 
     -- AI redirect to player (only owning client)
-    if behavior.redirectToPlayer and zombie:isLocal() then
+    if behavior.redirectToPlayer and not vaulting and zombie:isLocal() then
         local cooldown = behavior.redirectCooldownTicks or 300
         if (tickCounter - data.lastRedirectTick) >= cooldown then
             zombie:pathToLocationF(player:getX(), player:getY(), player:getZ())
@@ -618,13 +831,30 @@ local function onWeaponHitCharacter(attacker, target, weapon, damage)
         return
     end
 
-    local id = RegionManager.Shared.GetReliablePID(target)
-    local data = trackedZombies[id]
+    local data = trackedZombies[target]
     if not data then
         return
     end
 
     playHitSounds(target, data.moduleDef)
+end
+
+-- Called once from the shared hit handler, before the engine applies damage.
+function RegionManager.ZombieModuleClient.onWeaponHitReaction(zombie)
+    local tracked = trackedZombies[zombie]
+    local moduleDef = tracked and tracked.moduleDef
+    if not moduleDef and RegionManager.ZombieModules.hasRegisteredOutfits() then
+        moduleDef = RegionManager.ZombieModules.getByOutfit(zombie:getOutfitName())
+    end
+
+    resistedHits[zombie] = nil
+    if not moduleDef or moduleDef.resistKnockback ~= true or zombie:isOnFloor() then return false end
+    local chance = tonumber(moduleDef.knockbackResistanceChance) or 100
+    if chance >= 100 or (chance > 0 and ZombRandFloat(0, 100) < chance) then
+        resistedHits[zombie] = true
+        return true
+    end
+    return false
 end
 
 -- ============================================================================
@@ -640,15 +870,61 @@ local function onTick()
     tickCounter = tickCounter + 1
     tickFadingThemes()
 
+    -- Vanilla writes its reaction after OnWeaponHitCharacter returns.
+    for zombie in pairs(resistedHits) do
+        resistedHits[zombie] = nil
+        if zombie:isAlive() and zombie:getSquare() and not zombie:isOnFloor() then
+            zombie:setHitForce(0)
+            zombie:setStaggerBack(false)
+            zombie:setKnockedDown(false)
+            zombie:setHitReaction("")
+            zombie:setUsePhysicHitReaction(false)
+            if zombie:isCurrentState(StaggerBackState.instance()) then
+                zombie:changeState(ZombieIdleState.instance())
+            end
+        end
+    end
+
+    if tickCounter % DISCOVERY_INTERVAL == 0 then
+        local now = getTimestampMs()
+        for zombie, entry in pairs(discoveries) do
+            if zombie:isDead() or not zombie:getSquare() or now >= entry.expires then
+                discoveries[zombie] = nil
+            else
+                local outfit = zombie:getOutfitName()
+                local moduleDef = RegionManager.ZombieModules.getByOutfit(outfit)
+                if moduleDef then
+                    zombie:getModData().Apocalipse_TSY_IsModuleZombie = true
+                    requestManagedState(zombie, moduleDef, entry)
+                elseif outfit then
+                    discoveries[zombie] = nil
+                end
+            end
+        end
+        for onlineID, state in pairs(pendingStates) do
+            if now >= state.expires or applyManagedState(state.args) ~= false then
+                pendingStates[onlineID] = nil
+            end
+        end
+    end
+
     if tickCounter % OUTFIT_ENFORCE_INTERVAL ~= 0 then
         return
     end
 
-    for pid, data in pairs(trackedZombies) do
-        local zombie = data.zombieRef
-        if not zombie or zombie:isDead() then
-            trackedZombies[pid] = nil
+    for zombie, data in pairs(trackedZombies) do
+        local square = zombie:getSquare()
+        if zombie:isDead() or zombie:getOnlineID() ~= data.onlineID or not square
+            or not square:getMovingObjects():contains(zombie) then
+            removeTrackedZombie(zombie, data)
         elseif data.expectedOutfit then
+            local localOwner = zombie:isLocal()
+            if localOwner and not data.localOwner then
+                local discovery = getDiscovery(zombie)
+                discovery.reapply = true
+                requestManagedState(zombie, data.moduleDef, discovery)
+            end
+            data.localOwner = localOwner
             local curOutfit = zombie:getOutfitName()
             if curOutfit ~= data.expectedOutfit then
                 zombie:dressInNamedOutfit(data.expectedOutfit)
@@ -670,6 +946,14 @@ local function Apocalipse_TSY_OnServerCommand(module, command, args)
     -- ========================================================================
     -- Handle tough zombie hit broadcast from server
     -- ========================================================================
+    if command == "ManagedZombieState" and args then
+        if applyManagedState(args, true) == false then
+            pendingStates[args.z] = { args = args, expires = getTimestampMs() + DISCOVERY_TIMEOUT_MS }
+        elseif args.z then
+            pendingStates[args.z] = nil
+        end
+        return
+    end
     if command == "ToughZombieHit" then
         local zombieID = args.zombieID
         local persistentID = args.persistentID
@@ -689,6 +973,34 @@ end
 -- ============================================================================
 
 Events.OnZombieUpdate.Add(onZombieUpdate)
+Events.OnZombieCreate.Add(function(zombie)
+    ZombieVault.forget(zombie)
+    local old = trackedZombies[zombie]
+    if old then removeTrackedZombie(zombie, old) end
+    discoveries[zombie] = nil
+    if RegionManager.ZombieModules.hasRegisteredOutfits() then
+        local flags = zombie:getModData()
+        flags.Apocalipse_TSY_ForceModuleId = nil
+        local outfit = zombie:getOutfitName()
+        local moduleDef = RegionManager.ZombieModules.getByOutfit(outfit)
+        flags.Apocalipse_TSY_IsModuleZombie = moduleDef and true or nil
+        if moduleDef or not outfit then getDiscovery(zombie) end
+    end
+end)
+Events.OnZombieDead.Add(function(zombie)
+    ZombieVault.forget(zombie)
+    local data = trackedZombies[zombie]
+    if data then removeTrackedZombie(zombie, data) end
+    discoveries[zombie] = nil
+end)
 Events.OnWeaponHitCharacter.Add(onWeaponHitCharacter)
 Events.OnTick.Add(onTick)
+if Events.OnDisconnect then
+    Events.OnDisconnect.Add(function()
+        for zombie, data in pairs(trackedZombies) do removeTrackedZombie(zombie, data) end
+        for zombie in pairs(discoveries) do discoveries[zombie] = nil end
+        for id in pairs(managedByID) do managedByID[id] = nil end
+        for id in pairs(pendingStates) do pendingStates[id] = nil end
+    end)
+end
 Events.OnServerCommand.Add(Apocalipse_TSY_OnServerCommand)

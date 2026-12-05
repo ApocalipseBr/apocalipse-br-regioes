@@ -41,10 +41,8 @@
 ---@field announceExit boolean
 ---@field zombieSpeed number 1=Shambler, 2=FastShambler, 3=Sprinter
 ---@field zombieStrength number
----@field zombieDensity number
 ---@field zombieRespawn boolean
 ---@field zombiePopulationTarget number Explicit living-zombie target on region.z; enables population additions.
----@field zombiePopulationMaxDensity number Maximum zombies per 10x10 block on the region's floor; positive fractions round up.
 ---@field zombiePopulationBudget number Persisted lifetime addition allowance for this region ID.
 ---@field zombiePopulationInterval number Minimum real seconds between additions in this region.
 ---@field lootModifier number
@@ -161,7 +159,6 @@ RegionManager.Config.Categories = {
             g = 0.0,
             b = 0.5
         },
-        zombieDensity = 3.0,
         zombieRespawn = true,
         announceEntry = true,
         announceExit = true
@@ -207,7 +204,6 @@ RegionManager.Config.Regions = { -- Example: Muldraugh Downtown PVP
     enabled = true,
     customProperties = {
         zombieSpeed = 3,
-        zombieDensity = 5.0,
         pvpEnabled = true,
         sprinterChance = 100, -- 25% sprinter chance (1-100, default baseline: 50)
         message = "Voce acabou de entrar em territorio hostil e de infeccao alta! Cuidado extremo!"
@@ -241,7 +237,6 @@ RegionManager.Config.Regions = { -- Example: Muldraugh Downtown PVP
 --     enabled = true,
 --     customProperties = {
 --         zombieSpeed = 3,
---         zombieDensity = 5.0,
 --         sprinterChance = 80,  -- 80% chance zombies become sprinters (1-100, default: 50)
 --         message = "WARNING: Infected runners detected in this area!"
 --     }
@@ -287,12 +282,9 @@ RegionManager.Config.Regions = { -- Example: Muldraugh Downtown PVP
 RegionManager.Config.RegionsFilePath = "RegionManager_Regions.txt"
 
 -- Population work budgets are GLOBAL per tick: one region advances one step.
--- Existing zombieDensity is intentionally not reinterpreted as a new density unit.
 -- Regions opt in through zombiePopulationTarget; no configured regions are altered.
 RegionManager.Config.Population = {
     Enabled = true,
-    DefaultMaxDensity = 1, -- Zombies per 10x10 block, on the region's z level.
-    MaxDensity = 10,
     MaxTarget = 500,
     MaxLifetimeBudget = 5000,
     ChunkProbesPerStep = 8,
@@ -310,7 +302,7 @@ RegionManager.Config.Population = {
     PlacementAttempts = 16,
     ActivationDistance = 96,
     MinPlayerDistance = 12,
-    SettleMs = 3000,
+    FirstSpawnDelayMs = 30000,
     RetryMs = 5000,
     IntervalSeconds = 30,
     SpawnSpacingMs = 1000

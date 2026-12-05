@@ -1,47 +1,43 @@
 [h1]ApocalipseBR - Regiões[/h1]
 
-Region management for Project Zomboid Build 42 multiplayer servers. Create regions with custom PvP rules, zombie behavior, announcements, boss zombies, and sprinter screams.
+Region management for Project Zomboid Build 42 multiplayer servers. Players can browse regions on the map, and admins can draw regions and configure PvP, entry messages, zombie traits, and population targets in game.
 
-[h2]Region Builder - Updated for 42.18[/h2]
+[h2]Regions Panel and Map Builder (42.18)[/h2]
 [list]
-[*] Two-column editor: map on the left, scrollable properties on the right.
-[*] Drag to draw a region; pan and zoom to fine-tune boundaries.
-[*] Right-click the map to set either corner or cancel drawing.
-[*] Create, edit, and delete regions in game, or use the region config file.
-[*] Choose PvP, safe zone, or inherit/neutral behavior.
-[*] Optional entry message: fill it in to notify entering players, or leave blank for silence.
+[*] Everyone can open the Regions Panel from the ground right-click menu. The map starts at your position. Select a region from the list to center the map on its boundaries.
+[*] Admins can create, edit, and delete regions in the same panel. The map stays visible while editing, with scrollable properties alongside it. Saving or deleting returns to the list after the server confirms the change.
+[*] Drag to draw a rectangle, pan and zoom for precision, or right-click to set either corner individually or cancel drawing.
+[*] Choose a safe zone, PvP zone, or inherited region policy. PvP regions can force player safety off or let players use the usual safety controls.
+[*] Set an optional message for players entering the region.
 [/list]
 
-[h2]Per-Region Zombie Settings[/h2]
+[h2]Regional Zombie Spawning (42.18)[/h2]
 [list]
-[*] Percentage controls for sprinters, shamblers, toughness, cognition (door opening), vision, and hearing.
-[*] Tough zombies can absorb 1-99 extra hits before taking normal damage.
-[*] Cognition, vision, and hearing use consistent trait rolls per zombie.
-[*] Blank trait fields inherit defaults; explicit 0% disables that chance.
-[*] Chances are priority thresholds, not weighted distributions. Hover the trait rules button for details.
+[*] Set a population target in the region editor to opt in. The server counts living zombies on the region's configured floor and scales its target by how much of the region is loaded near players.
+[*] When the observed count is below target, the server adds zombies one at a time. Spawn tiles must be loaded and walkable, away from players, and have a route to a nearby player. Safehouses and overlapping regions that exclude zombies are skipped.
+[*] Set the time between additions and a lifetime spawn budget. The budget follows the region ID across unloads and server restarts. Choose a one-time encounter or enable replenishment while budget remains.
 [/list]
 
-[h2]PvP and Safe Zones[/h2]
+[h2]Zombie Traits, Bosses, and Screams[/h2]
 [list]
-[*] Automatic safe-zone coverage outside PvP regions within the supported base-map bounds; enabled by default.
-[*] Forced PvP on region entry is enabled by default. Disabling enforcement preserves vanilla safety controls.
-[*] Manual safe zones remain protected independently of automatic coverage.
+[*] Configure sprinter, shambler, toughness, door opening, vision, and hearing chances per region. Blank fields inherit defaults. Explicit 0% disables that chance. Hover the trait rules button for details.
+[*] Tough zombies can absorb 1–99 extra hits before taking normal damage. Door opening, vision, and hearing use consistent trait rolls per zombie.
+[*] Registered outfits let compatible boss mods such as Projeto Nemesis assign custom stats, health, behavior, theme music, and sound effects.
+[*] Sprinters have custom movement and lunge animations. Their screams can attract nearby zombies.
 [/list]
 
-[h2]Bosses and Sprinter Screams[/h2]
+[h2]Sandbox Settings[/h2]
 [list]
-[*] Outfit-based boss modules with custom stats, health, music, and sound effects.
-[*] Sprinter screams with configurable chances, volume, range, cooldowns, and nearby zombie attraction.
-[*] Custom sprinter movement and lunge animations.
-[*] Multiplayer toughness hit updates are sent only to nearby players.
+[*] [b]RegionManager | Sprinter fence vaults[/b] (on by default in 42.18). Sprinters can climb eligible tall fences and perform running vaults over low fences. Turn it off to restore vanilla fence behavior. Sprinter window behavior uses its existing rules.
+[*] [b]RegionManager | Automatic non-PvP coverage[/b] (on by default in 42.18). Protects the supported base-map bounds outside enabled PvP regions. Restart the server after changing it. Manual safe zones have their own protection.
+[*] [b]RegionManager | Advanced settings[/b]. Enable debug logs or tune zombie decision caching and pending confirmation cleanup. In 42.18, configure forced PvP in each region's properties. The global PvP toggle is legacy.
+[*] [b]Apocalipse_TSY | Sprinter screams[/b]. Configure time of day, discovery and chase chances, cooldowns, volume, range, close screams, limits on clustered screams, nearby zombie attraction, and how often zombies are checked for screams.
 [/list]
 
 [h2]Quick Start[/h2]
-Join as admin, right-click the ground, open Regions Panel, and select New Region. Draw the area, fill in its properties, and submit. Use Edit Region to revise it.
+Right-click the ground and open Regions Panel. Admins can select New Region to draw an area, set its properties, and save. To revise an existing region, select it from the list and choose Edit Region.
 
-Region options are on the RegionManager sandbox page; scream options are under Apocalipse_TSY. Restart the server after changing automatic safe-zone coverage.
-
-[b]Requires:[/b] Project Zomboid Build 42, minimum 42.14. New builder and cognition/vision/hearing controls target 42.18.
+[b]Requires:[/b] Project Zomboid Build 42, minimum 42.14. The player map, updated editor, population system, cognition/vision/hearing controls, and fence-vault setting described here target 42.18.
 
 [b]Author:[/b] Hypothetic
 [b]Credits:[/b] Sprinter scream system based on SIMBAproduz's "theySEE YOU".

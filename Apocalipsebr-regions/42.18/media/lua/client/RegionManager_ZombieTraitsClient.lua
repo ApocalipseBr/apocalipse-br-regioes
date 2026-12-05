@@ -72,6 +72,9 @@ end
 
 local function apply(zombie, profile)
     if not isLoaded(zombie) then return false end
+    local modules = RegionManager.ZombieModules
+    local moduleDef = modules and modules.getByOutfit(zombie:getOutfitName())
+    if moduleDef and moduleDef.externalCombat then return false end
     if not initialize() then return false end
     local saved = {}
     for key, option in pairs(options) do saved[key] = option:getValue() end
