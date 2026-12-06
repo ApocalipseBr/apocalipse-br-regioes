@@ -41,6 +41,8 @@ end
 -- Key: reliable persistentID, Value: IsoZombie reference.
 local ZombieRefByPID = {}
 local managedByID = setmetatable({}, { __mode = "v" })
+local initialTargets = setmetatable({}, { __mode = "k" })
+local INITIAL_TARGET_TIMEOUT_MS = 10000
 
 local function cacheZombieRefByPID(zombie, persistentID)
     if not zombie or zombie:isDead() then
@@ -104,6 +106,17 @@ local function sendManagedState(player, zombie, data, pid, previousOutfitID, hit
     payload.x, payload.y, payload.level = zombie:getX(), zombie:getY(), zombie:getZ()
     payload.hitCounter, payload.maxHits = data.toughnessHitCounter or 0, data.maxHits
     payload.health = zombie:getHealth()
+    local initial = initialTargets[zombie]
+    if initial then
+        local remaining = initial.expires - getTimestampMs()
+        if remaining > 0 and initial.pid == pid and initial.onlineID == onlineID
+            and getPlayerByOnlineID(initial.playerID) == initial.player and initial.player:isAlive() then
+            payload.initialTargetID = initial.playerID
+            payload.initialTargetRemaining = remaining
+        else
+            initialTargets[zombie] = nil
+        end
+    end
     if player then
         sendServerCommand(player, "Apocalipse_TSY", "ManagedZombieState", payload)
     else
@@ -796,7 +809,7 @@ local function getManagedPID(zombie)
 end
 
 --- Register a live module zombie after conversion or server recreation.
-function RegionManager.ZombieModules.attachServerZombie(zombie, moduleDef, outfit, previousPID, previousOutfitID)
+function RegionManager.ZombieModules.attachServerZombie(zombie, moduleDef, outfit, previousPID, previousOutfitID, initialTarget)
     if not zombie or not moduleDef or not outfit then return end
     local pid = getManagedPID(zombie)
     if not pid then return end
@@ -838,6 +851,14 @@ function RegionManager.ZombieModules.attachServerZombie(zombie, moduleDef, outfi
     if zombie:getOnlineID() >= 0 then managedByID[zombie:getOnlineID()] = zombie end
     applyDecisionsToZombie(zombie, data)
     cacheZombieRefByPID(zombie, pid)
+    if initialTarget then
+        initialTargets[zombie] = {
+            pid = pid, onlineID = zombie:getOnlineID(),
+            player = initialTarget, playerID = initialTarget:getOnlineID(),
+            expires = getTimestampMs() + INITIAL_TARGET_TIMEOUT_MS,
+        }
+        zombie:setTarget(initialTarget)
+    end
     managedAnnouncements[zombie] = { pid = pid, previousOutfitID = previousOutfitID }
     if moduleDef.onServerAttach then
         local ok, err = pcall(moduleDef.onServerAttach, zombie, outfit)

@@ -45,7 +45,7 @@ end
 ---   resistKnockback? boolean         Enable knockback resistance for weapon hits
 ---   knockbackResistanceChance? number  Percent chance per hit (default 100 when enabled)
 ---   onServerAttach? function(zombie, outfitName)  Restore module-specific server state
----   onClientAttach? function(zombie, outfitName)  Initialize client state after the property stamp
+---   onClientAttach? function(zombie, outfitName, initialTargetID, initialTargetRemaining)  Initialize after the property stamp. The optional target and its remaining milliseconds come from attachServerZombie.
 ---   onHitZombie? function(zombie, attacker, bodyPart, weapon)  Pre-damage notification for tracked zombies
 ---   onClientDetach? function(zombie)              Release module state on unload, death or reuse
 ---   externalCombat? boolean   Apply managed identity and hit-count armor without Regiões behavior or HP overrides

@@ -355,7 +355,7 @@ local function applyManagedState(args, searchNearby)
     flags.Apocalipse_TSY_IsModuleZombie = true
     discoveries[zombie] = nil
     if reapply and moduleDef.onClientAttach then
-        local ok, err = pcall(moduleDef.onClientAttach, zombie, args.outfit)
+        local ok, err = pcall(moduleDef.onClientAttach, zombie, args.outfit, args.initialTargetID, args.initialTargetRemaining)
         if not ok then print("RegionManager.ZombieModules: " .. moduleDef.id .. " onClientAttach: " .. tostring(err)) end
     end
     return true
