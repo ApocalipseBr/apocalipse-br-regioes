@@ -67,7 +67,16 @@ module.exports = (mod, run) => {
                 getX = function(self) return self.x end, getY = function(self) return self.y end,
                 getZ = function(self) return self.z end, isDead = function(self) return self.dead end,
                 getPlayerNum = function(self) return self.id - 1 end,
-                isLocalPlayer = function(self) return self.localViewer end }
+                isLocalPlayer = function(self) return self.localViewer end,
+                getVehicle = function(self) return self.vehicle end,
+                getVariableBoolean = function(self) return self.parkouring == true end,
+                getVariableString = function(self) return self.parkouring and 'KJLC_LedgeUp' or '' end,
+                getVariableFloat = function(_, _, default) return default end,
+                setForceX = function(self, x) self.x = x end, setForceY = function(self, y) self.y = y end,
+                setZ = function(self, z) self.z = z end, setLastZ = function() end,
+                setbFalling = function() end, setFallTime = function() end,
+                setCurrentSquareFromPosition = function(self) self.squareUpdated = true end,
+                setMovingSquareNow = function(self) self.movingSquareUpdated = true end }
         end
         local runner, simulator, viewer = player(1, 11.24, 20.5, 1), player(2, 10.1, 20.5, 0), player(3, 10.5, 19.5, 0)
         runner.localViewer = true
@@ -110,6 +119,7 @@ module.exports = (mod, run) => {
             function z:setbClimbing(value) self.climbing = value end
             function z:setCollidable(value) self.collidable = value end
             function z:setCurrentSquareFromPosition() self.placed = true end
+            function z:setMovingSquareNow() self.movingSquareUpdated = true end
             function z:getAlpha(index) return self.alpha[index] or 0 end
             function z:getTargetAlpha(index) return self.targetAlpha[index] or 0 end
             function z:setAlpha(index, value) self.alpha[index] = value end
@@ -123,6 +133,7 @@ module.exports = (mod, run) => {
         end
         local edge = { x = 10, y = 20, z = 0, dx = 1, dy = 0 }
         local Wall = (function() ${load('shared/RegionManager_WallClimbShared')} end)()
+        local remoteCode = function() ${load('client/RegionManager_RemoteParkour')} end
         local logs = {}
         Wall.log = function(message) logs[#logs + 1] = message end
         local activeClimb
@@ -152,6 +163,7 @@ module.exports = (mod, run) => {
         }
         require = function(name)
             if name == 'RegionManager_WallClimbShared' then return Wall end
+            if name == 'RegionManager_RemoteParkour' then return remoteCode() end
             if name == 'RegionManager_ZombieServerHelper' then return helper end
             error(name)
         end
@@ -381,17 +393,47 @@ module.exports = (mod, run) => {
         observer.vars[Wall.progress] = '60'
         assert(climb.update(observer) and observer.moves == 0 and observer.z == 0)
         Events.OnTick.run()
-        assert(observer:getAlpha(0) == 1 and observer:isOutlineHighlight(0))
+        assert(observer.z > 0 and observer.z < 1 and observer:getAlpha(0) == 1 and observer:isOutlineHighlight(0))
+        local ascentZ = observer.z
+        observer.z = 0
+        clock = clock + 50
+        assert(climb.update(observer))
+        Events.OnTick.run()
+        assert(observer.z >= ascentZ, 'observer reapplies fractional height after native movement')
         sendEvent('End', { zombie = 101, id = 45 })
-        assert(not observer.vars[Wall.active] and observer:getAlpha(0) == 0 and not observer:isOutlineHighlight(0))
+        assert(observer.z == 0 and not observer.vars[Wall.active]
+            and observer:getAlpha(0) == 0 and not observer:isOutlineHighlight(0))
         sendEvent('Start', remote)
         assert(not climb.update(observer), 'ended attempt does not replay')
         remote.id = 46
         sendEvent('Start', remote)
         assert(climb.update(observer))
         observer.action = 'hitreaction'
-        assert(not climb.update(observer) and observer.moves == 0 and not observer.vars[Wall.active])
+        assert(not climb.update(observer) and observer.z == 0 and not observer.vars[Wall.active])
     `, 'client ownership, acceptance, observer playback and deduplication');
+
+    run(fixture + `
+        multiplayer = true
+        local climb = clientCode()
+        local observer = zombie(101, false)
+        sendEvent('Start', {x=10,y=20,z=0,dx=1,dy=0,zombie=101,id=45,route=41,token=2,player=1})
+        assert(climb.update(observer))
+        clock = clock + 2700
+        assert(climb.update(observer))
+        Events.OnTick.run()
+        local height = observer.z
+        assert(height > 0 and height < 1, 'observer prediction never commits a floor change')
+        sendEvent('End', {zombie=101,id=45,landed=true})
+        assert(not observer.vars[Wall.active])
+        clock = clock + 80
+        Events.OnTick.run()
+        assert(observer.z > height and observer.z < 1, 'confirmed landings blend toward the roof')
+        clock = clock + 81
+        Events.OnTick.run()
+        assert(observer.z == 1 and math.floor(observer.x) == 11 and observer.movingSquareUpdated)
+        assert(#packets == 0 and not climb.update(observer), 'the observer sends no commands and releases playback')
+        assert(logs[#logs]:find('landed', 1, true))
+    `, 'zombie observer blends the existing confirmed End into the rooftop position');
 
     run(fixture + `
         multiplayer = true
@@ -410,6 +452,84 @@ module.exports = (mod, run) => {
         owner.vars[Wall.progress] = '100'
         assert(not climb.update(owner) and owner.z == 1 and math.floor(owner.y) == 19)
     `, 'client reroutes after a busy response and takes the approved side');
+
+    run(fixture + `
+        multiplayer = true
+        runner.localViewer, runner.x, runner.z, runner.parkouring = false, 10.65, 0, true
+        simulator.localViewer, simulator.parkouring = true, true
+        local path = KJLC.PATHS.KJLC_LedgeUp
+        local checked = 0
+        KJLC.findLedge = function(player)
+            assert(player == runner)
+            checked = checked + 1
+            return {sq=base, z=0, wall=11, dist=0.35, lateral=20.5, d={dx=1,dy=0,s=1,axis='x'}}
+        end
+        KJLCClimbAction = { pathAt = function(_, progress) return 0.35 - progress, progress end }
+        clientCode()
+        Events.OnTick.run()
+        assert(checked == 1 and runner.z == 0 and simulator.z == 0)
+        clock = clock + 1000
+        Events.OnTick.run()
+        assert(runner.z > 0 and runner.z < 1 and runner.x < 11 and runner.squareUpdated)
+        local firstHeight = runner.z
+        runner.parkouring, runner.z = false, 0
+        clock = clock + 300
+        Events.OnTick.run()
+        assert(runner.z > firstHeight, 'a cue gap and a native pose reset do not rewind ascent')
+        runner.parkouring = true
+        clock = clock + 700
+        Events.OnTick.run()
+        assert(checked == 1, 'the returning cue does not start a second prediction')
+        assert(runner.z > 0.25 and runner.z < 1, 'the observer reconstructs a continuous fractional Z')
+        local beforeLanding = runner.z
+        sendEvent('Route', {x=10,y=20,z=0,dx=1,dy=0,player=1,id=55})
+        clock = clock + 80
+        Events.OnTick.run()
+        assert(runner.z > beforeLanding and runner.z < 1, 'server confirmation blends the last part of the climb')
+        clock = clock + 81
+        Events.OnTick.run()
+        assert(runner.z == 1 and math.floor(runner.x) == 11 and runner.movingSquareUpdated)
+        assert(simulator.z == 0 and #packets == 0, 'no observer commands or local-player writes')
+        runner.x, runner.z = 12.1, 1
+        Events.OnTick.run()
+        assert(runner.x == 12.1, 'native rooftop movement takes over immediately')
+        clock = clock + 501
+        runner.parkouring, runner.z = false, 0
+        Events.OnTick.run()
+        assert(runner.z == 0, 'a stale ledge does not undo a later descent')
+    `, 'observed player ascent and authoritative landing without observer commands');
+
+    run(fixture + `
+        multiplayer = true
+        runner.localViewer, runner.x, runner.z = false, 10.65, 0
+        clientCode()
+        sendEvent('Route', {x=10,y=20,z=0,dx=1,dy=0,player=1,id=56})
+        clock = clock + 161
+        Events.OnTick.run()
+        assert(runner.z == 1, 'a missed animation cue does not strand a remote player downstairs')
+        runner.localViewer, runner.z = true, 0
+        sendEvent('Route', {x=10,y=20,z=0,dx=1,dy=0,player=1,id=57})
+        Events.OnTick.run()
+        assert(runner.z == 0, 'a confirmation never moves a local player')
+    `, 'remote floor correction when the player animation signal is missed');
+
+    run(fixture + `
+        multiplayer = true
+        runner.localViewer, runner.x, runner.z, runner.parkouring = false, 10.65, 0, true
+        KJLC.findLedge = function()
+            return {sq=base, z=0, wall=11, dist=0.35, lateral=20.5, d={dx=1,dy=0,s=1,axis='x'}}
+        end
+        KJLCClimbAction = { pathAt = function(_, progress) return 0.35, progress end }
+        clientCode()
+        Events.OnTick.run()
+        clock = clock + 1500
+        Events.OnTick.run()
+        assert(runner.z > 0 and runner.z < 1)
+        runner.parkouring = nil
+        clock = clock + 751
+        Events.OnTick.run()
+        assert(runner.z == 0 and #packets == 0, 'an aborted remote action releases its predicted height')
+    `, 'observer releases a predicted climb when the native action ends');
 
     run(fixture + `
         multiplayer = true
@@ -439,13 +559,14 @@ module.exports = (mod, run) => {
         request('Start', simulator, {zombie=101, player=1, route=route.id, token=2})
         request('End', viewer, {zombie=100, id=id})
         assert(#packets == 7 and packets[7].command == 'Busy', 'reserve the ledge and require owner for explicit end')
-        request('End', simulator, {zombie=100, id=id})
-        assert(#packets == 10 and packets[8].command == 'End')
+        request('End', simulator, {zombie=100, id=id, landed=true})
+        assert(#packets == 10 and packets[8].command == 'End' and packets[8].args.landed)
         request('Start', simulator, {zombie=101, player=1, route=route.id, token=2})
         assert(#packets == 13, 'release the ledge on end')
         actors[101].owner = viewer
         Events.OnTick.run()
-        assert(#packets == 16 and packets[14].command == 'End', 'server cancels on ownership change')
+        assert(#packets == 16 and packets[14].command == 'End' and not packets[14].args.landed,
+            'server cancels on ownership change')
         clock = clock + Wall.routeMs
         Events.OnTick.run()
         request('Start', simulator, start)

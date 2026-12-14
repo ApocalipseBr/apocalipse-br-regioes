@@ -3,6 +3,7 @@ local Wall = {
     routeMs = 35000,
     climbMs = 6000,
     clipSpeed = 1.3,
+    observerSettleMs = 160,
     radius = 40,
     recruitRadius = 9,
     revealRadius = 12,
@@ -12,6 +13,11 @@ local Wall = {
 
 function Wall.log(message)
     print("[RegionManager WallClimb] " .. message)
+end
+
+function Wall.blendPosition(from, x, y, z, progress)
+    local weight = progress * progress * (3 - 2 * progress)
+    return from.x + (x - from.x) * weight, from.y + (y - from.y) * weight, from.z + (z - from.z) * weight
 end
 
 function Wall.integer(value, min, max)

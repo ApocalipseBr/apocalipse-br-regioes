@@ -1,4 +1,5 @@
 local Wall = require "RegionManager_WallClimbShared"
+local RemoteParkour = require "RegionManager_RemoteParkour"
 local Climb = {}
 local routes, remote, seen, occupied = {}, {}, {}, {}
 local sessions = setmetatable({}, { __mode = "k" })
@@ -79,7 +80,20 @@ local function stop(zombie, session, resume, outcome)
         restoreReveal(zombie, session)
         zombie:clearVariable(Wall.active)
         zombie:clearVariable(Wall.progress)
-        if not session.observer then
+        if session.observer then
+            local endZ = session.settle and session.settle.beforeZ or zombie:getZ()
+            if not zombie:isLocal() and session.last and outcome ~= "landed"
+                and zombie:getZ() > session.edge.z and zombie:getZ() < session.edge.z + 1
+                and math.abs(zombie:getZ() - session.last.z) < 0.01 then
+                zombie:setZ(session.edge.z)
+                zombie:setLastZ(session.edge.z)
+                zombie:setCurrentSquareFromPosition()
+                zombie:setMovingSquareNow()
+            end
+            Wall.log(string.format("Observer ended zombie %d climb at %s (%s, progress %.0f%%, Z %.2f, %d native Z corrections)",
+                session.onlineID, session.key, outcome or "interrupted", session.frame or 0,
+                endZ, session.overwrites or 0))
+        else
             local action = outcome == "landed" and "landed" or "aborted"
             Wall.log("Zombie " .. session.onlineID .. " " .. action .. " at ledge " .. session.key
                 .. " (" .. (outcome or "interrupted") .. ", progress " .. (session.frame or 0) .. "%)")
@@ -88,7 +102,8 @@ local function stop(zombie, session, resume, outcome)
             if isClient() and session.id and zombie:isLocal() then
                 local owner = zombie:getOwnerPlayer()
                 if owner then
-                    sendClientCommand(owner, Wall.module, "End", { zombie = session.onlineID, id = session.id })
+                    sendClientCommand(owner, Wall.module, "End", { zombie = session.onlineID, id = session.id,
+                        landed = outcome == "landed" })
                 end
             end
         end
@@ -120,6 +135,16 @@ local function animate(zombie, session, now)
     zombie:setVariable(Wall.active, true)
 end
 
+local function prepareMotion(session, path, x, y)
+    local edge = session.edge
+    local wallX, wallY = edge.x + math.max(0, edge.dx), edge.y + math.max(0, edge.dy)
+    local distance = edge.dx * (wallX - x) + edge.dy * (wallY - y)
+    session.path, session.wallX, session.wallY = path, wallX, wallY
+    session.shift = distance - path.a[1]
+    session.lateral = edge.dx ~= 0 and y or x
+    session.direction = direction(edge)
+end
+
 local function begin(zombie, session, now)
     local edge, path = session.edge, curve()
     local takeoffX, takeoffY = Wall.approach(edge)
@@ -135,18 +160,12 @@ local function begin(zombie, session, now)
         cell:createNewGridSquare(edge.x, edge.y, edge.z + 1, true)
     end
 
-    local wallX, wallY = edge.x + math.max(0, edge.dx), edge.y + math.max(0, edge.dy)
-    local x, y = zombie:getX(), zombie:getY()
-    local distance = edge.dx * (wallX - x) + edge.dy * (wallY - y)
-    session.path, session.wallX, session.wallY = path, wallX, wallY
-    session.shift = distance - path.a[1]
-    session.lateral = edge.dx ~= 0 and y or x
+    prepareMotion(session, path, zombie:getX(), zombie:getY())
     zombie:getPathFindBehavior2():cancel()
     zombie:setPath2(nil)
     zombie:setThumpTarget(nil)
     zombie:setVariable("bPathfind", false)
     zombie:setVariable("bMoving", false)
-    session.direction = direction(edge)
     zombie:faceDirection(session.direction)
     animate(zombie, session, now)
     return true
@@ -196,14 +215,55 @@ local function climbProgress(session, marker, now)
     return math.max(session.frame or 0, math.min(progress, 100))
 end
 
+local function settleObserver(zombie, session, now)
+    if session.settle then return end
+    session.settle = { started = now, beforeZ = zombie:getZ(), from = session.last or
+        { x = zombie:getX(), y = zombie:getY(), z = zombie:getZ() } }
+    zombie:clearVariable(Wall.active)
+end
+
+local function updateObserver(zombie, session, now)
+    local edge = session.edge
+    if session.last and math.abs(zombie:getZ() - session.last.z) > 0.04 then
+        session.overwrites = (session.overwrites or 0) + 1
+    end
+    if zombie:getZ() >= edge.z + 1 and Wall.atTop(zombie, edge) then
+        settleObserver(zombie, session, now)
+    end
+    if session.settle then
+        if not Wall.geometry(edge) then return false, "observer landing geometry unavailable" end
+        local progress = math.min((now - session.settle.started) / Wall.observerSettleMs, 1)
+        local x, y, z = positionAt(session, 1)
+        place(zombie, Wall.blendPosition(session.settle.from, x, y, z, progress))
+        zombie:setMovingSquareNow()
+        return progress < 1, "landed"
+    end
+    if now - session.started >= Wall.climbMs then return false, "observer timed out" end
+    if not Wall.near(zombie, edge.x + 0.5, edge.y + 0.5, 3) then return false, "observer left ledge" end
+
+    local marker = tonumber(zombie:getVariableString(Wall.progress)) or 0
+    local elapsed = (now - session.started) * Wall.clipSpeed / (session.path.dur * 10)
+    session.frame = math.min(100, math.max(session.frame or 0, marker, elapsed))
+    local x, y, z = positionAt(session, session.frame / 100)
+    if edge.dx ~= 0 then
+        x = session.wallX - edge.dx * math.max(edge.dx * (session.wallX - x), 0.02)
+    else
+        y = session.wallY - edge.dy * math.max(edge.dy * (session.wallY - y), 0.02)
+    end
+    z = math.min(z, edge.z + 0.99)
+    session.airborne = session.airborne or z > edge.z + 0.01
+    session.last = session.last or {}
+    session.last.x, session.last.y, session.last.z = x, y, z
+    zombie:faceDirection(session.direction)
+    place(zombie, x, y, z)
+    zombie:setMovingSquareNow()
+    return true
+end
+
 local function updateClimb(zombie, session, now)
     local marker = tonumber(zombie:getVariableString(Wall.progress))
     local edge = session.edge
     local alreadyOnRoof = zombie:getZ() >= edge.z + 1 and Wall.atTop(zombie, edge)
-    if session.observer then
-        session.airborne = session.airborne or (marker and marker > curve().takeoff * 100)
-        return not alreadyOnRoof and marker ~= 100 and now - session.started < Wall.climbMs
-    end
     if alreadyOnRoof then
         local top, reason = Wall.entranceGeometry(edge, session.route)
         return false, top and "landed" or reason
@@ -358,6 +418,7 @@ function Climb.update(zombie)
     end
     if session then session.updated = now end
     if session and session.started then
+        if session.observer then return true end
         local running, outcome = updateClimb(zombie, session, now)
         if running then return true end
         stop(zombie, session, not session.observer, outcome)
@@ -368,7 +429,11 @@ function Climb.update(zombie)
         if attempt and now < attempt.expires and Wall.near(zombie, attempt.edge.x + 0.5, attempt.edge.y + 0.5, 2) then
             remote[onlineID] = nil
             sessions[zombie] = attempt
+            local x, y = Wall.approach(attempt.edge)
+            if Wall.atBase(zombie, attempt.edge) then x, y = zombie:getX(), zombie:getY() end
+            prepareMotion(attempt, curve(), x, y)
             animate(zombie, attempt, now)
+            Wall.log("Observer playing zombie " .. onlineID .. " climb at ledge " .. Wall.edgeKey(attempt.edge))
             return true
         end
         return false
@@ -498,6 +563,7 @@ local function onCommand(module, command, args)
                 edge.player, edge.id, edge.expires = args.player, args.id, now + Wall.routeMs
                 addEntrances(edge, args.left == true, args.right == true)
                 routes[args.player] = edge
+                RemoteParkour.confirm(edge, now)
                 Wall.log("Received ledge " .. Wall.edgeKey(edge) .. " for player " .. edge.player)
             end
         end
@@ -525,7 +591,12 @@ local function onCommand(module, command, args)
         for zombie, session in pairs(sessions) do
             if session.onlineID == args.zombie and session.id == args.id then
                 session.id = nil
-                stop(zombie, session, true, args.reason or "server ended attempt")
+                if session.observer and args.landed == true and not zombie:isLocal() and Wall.upright(zombie)
+                    and Wall.near(zombie, session.edge.x + 0.5, session.edge.y + 0.5, 3) then
+                    settleObserver(zombie, session, now)
+                else
+                    stop(zombie, session, true, args.reason or "server ended attempt")
+                end
             end
         end
     elseif command == "Start" then
@@ -563,7 +634,7 @@ local function onCommand(module, command, args)
                 return
             end
         end
-        remote[args.zombie] = { edge = edge, onlineID = args.zombie, id = args.id,
+        remote[args.zombie] = { edge = edge, key = key, onlineID = args.zombie, id = args.id,
             observer = true, expires = now + 1350 }
     end
 end
@@ -573,18 +644,26 @@ Events.OnGameStart.Add(hookParkour)
 hookParkour()
 Events.OnTick.Add(function()
     local now = getTimestampMs()
+    RemoteParkour.update(now)
     for zombie, session in pairs(sessions) do
         if now - (session.updated or session.started) >= 1600 then
             stop(zombie, session, false, "zombie stopped updating")
         elseif session.started then
-            if not session.observer then
+            if session.observer then
+                if zombie:isLocal() or zombie:getOnlineID() ~= session.onlineID or not Wall.upright(zombie) then
+                    stop(zombie, session, false, "observer lost zombie or ownership changed")
+                else
+                    local running, outcome = updateObserver(zombie, session, now)
+                    if running then revealClimber(zombie, session) else stop(zombie, session, false, outcome) end
+                end
+            else
                 -- The temporary physics flag must be off by render time.
                 zombie:setbClimbing(false)
                 if session.airborne and zombie:isLocal() and zombie:getActionStateName() == "turnalerted" then
                     zombie:faceDirection(session.direction)
                 end
+                revealClimber(zombie, session)
             end
-            revealClimber(zombie, session)
         end
     end
     for id, edge in pairs(routes) do if now >= edge.expires then routes[id] = nil end end
@@ -598,6 +677,7 @@ if Events.OnDisconnect then
         routes, remote, seen, occupied = {}, {}, {}, {}
         pursuits = setmetatable({}, { __mode = "k" })
         pendingPursuit = setmetatable({}, { __mode = "k" })
+        RemoteParkour.reset()
     end)
 end
 

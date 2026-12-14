@@ -34,13 +34,14 @@ local function publish(player, edge, now)
     Wall.log("Published ledge " .. Wall.edgeKey(edge) .. " for player " .. edge.player)
 end
 
-local function endAttempt(attempt, reason)
+local function endAttempt(attempt, reason, landed)
     attempts[attempt.zombie] = nil
     reservations[attempt.key] = nil
     if reason then
         Wall.log("Server ended zombie " .. attempt.zombie .. " climb at " .. attempt.key .. " (" .. reason .. ")")
     end
-    relay("End", { zombie = attempt.zombie, id = attempt.id, key = attempt.key, reason = reason }, attempt.edge)
+    relay("End", { zombie = attempt.zombie, id = attempt.id, key = attempt.key,
+        reason = reason, landed = landed == true }, attempt.edge)
 end
 
 local function rejectStart(route, edgeKey, zombieID, reason)
@@ -72,7 +73,10 @@ local function onCommand(module, command, player, args)
     if not Wall.integer(args.zombie, 0, 32767) then return end
     local attempt = attempts[args.zombie]
     if command == "End" then
-        if attempt and attempt.owner == player and attempt.id == args.id then endAttempt(attempt) end
+        if attempt and attempt.owner == player and attempt.id == args.id then
+            local landed = args.landed == true and attempt.actor:getOwnerPlayer() == player
+            endAttempt(attempt, nil, landed)
+        end
         return
     end
     if command ~= "Start" or attempt or not Wall.integer(args.token, 1, 2147483647)
