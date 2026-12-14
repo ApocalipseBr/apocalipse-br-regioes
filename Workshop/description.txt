@@ -2,6 +2,13 @@
 
 Region management for Project Zomboid Build 42 multiplayer servers. Players can browse regions on the map, and admins can draw regions and configure PvP, entry messages, zombie traits, and population targets in game.
 
+[h2]Zombies Can Follow You Over Fences and Onto Roofs[/h2]
+[list]
+[*] [b]Low and tall fences[/b] — Sprinters can vault low fences at a run and scramble over some tall fences, including chain-link fences. Fence vaults are on by default and can be turned off in the RegionManager sandbox settings.
+[*] [b]Optional rooftop chases[/b] — With [url=https://steamcommunity.com/sharedfiles/filedetails/?id=3849888641]KINETICS - Parkour[/url] enabled, walkers and sprinters can follow you up a one-storey wall after you climb onto a flat roof or terrace. Nearby zombies can follow one after another, and you can see the outline of a climbing zombie if the wall blocks your view from above.
+[/list]
+You only need KINETICS - Parkour for rooftop chases, which require Build 42.21 or newer. Fence vaults are included in Regions.
+
 [h2]Regions Panel and Map Builder (42.18)[/h2]
 [list]
 [*] Everyone can open the Regions Panel from the ground right-click menu. The map starts at your position. Select a region from the list to center the map on its boundaries.
@@ -28,7 +35,7 @@ Region management for Project Zomboid Build 42 multiplayer servers. Players can 
 
 [h2]Sandbox Settings[/h2]
 [list]
-[*] [b]RegionManager | Sprinter fence vaults[/b] (on by default in 42.18). Sprinters can climb eligible tall fences and perform running vaults over low fences. Turn it off to restore vanilla fence behavior. Sprinter window behavior uses its existing rules.
+[*] [b]RegionManager | Sprinter fence vaults[/b] (on by default in 42.18). Turn it off to restore standard fence behavior.
 [*] [b]RegionManager | Automatic non-PvP coverage[/b] (on by default in 42.18). Protects the supported base-map bounds outside enabled PvP regions. Restart the server after changing it. Manual safe zones have their own protection.
 [*] [b]RegionManager | Advanced settings[/b]. Enable debug logs or tune zombie decision caching and pending confirmation cleanup. In 42.18, configure forced PvP in each region's properties. The global PvP toggle is legacy.
 [*] [b]Apocalipse_TSY | Sprinter screams[/b]. Configure time of day, discovery and chase chances, cooldowns, volume, range, close screams, limits on clustered screams, nearby zombie attraction, and how often zombies are checked for screams.
@@ -37,7 +44,7 @@ Region management for Project Zomboid Build 42 multiplayer servers. Players can 
 [h2]Quick Start[/h2]
 Right-click the ground and open Regions Panel. Admins can select New Region to draw an area, set its properties, and save. To revise an existing region, select it from the list and choose Edit Region.
 
-[b]Requires:[/b] Project Zomboid Build 42, minimum 42.14. The player map, updated editor, population system, cognition/vision/hearing controls, and fence-vault setting described here target 42.18.
+[b]Requires:[/b] Project Zomboid Build 42, minimum 42.14. The player map, updated editor, population system, cognition/vision/hearing controls, and fence-vault setting described here target 42.18+.
 
 [b]Author:[/b] Hypothetic
 [b]Credits:[/b] Sprinter scream system based on SIMBAproduz's "theySEE YOU".

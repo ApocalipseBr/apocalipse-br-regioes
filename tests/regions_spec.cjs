@@ -23,6 +23,8 @@ function files(dir) {
 require('./map_picker_spec.cjs')(mod, run);
 require('./population_spec.cjs')(mod, run);
 require('./zombie_vault_spec.cjs')(mod, run);
+require('./sprinter_scream_spec.cjs')(mod, run);
+require('./zombie_wall_climb_spec.cjs')(mod, run);
 require('./managed_zombie_spec.cjs')(mod, run);
 
 for (const file of files(mod)) {

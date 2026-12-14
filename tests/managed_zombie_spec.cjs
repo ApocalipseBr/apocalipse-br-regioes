@@ -56,6 +56,7 @@ module.exports = function (mod, run) {
         require = function(name)
             if name == 'RegionManager_ZombieServerHelper' then return serverHelper end
             if name == 'RegionManager_ZombieVault' then return vault end
+            if name == 'RegionManager_ZombieWallClimb' then return { update = function() end, forget = function() end } end
         end
         ${read('server/RegionManager_ZombieServer.lua')}
         local serverEvents = Events

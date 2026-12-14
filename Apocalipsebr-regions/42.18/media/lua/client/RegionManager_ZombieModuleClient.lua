@@ -17,6 +17,7 @@ require "RegionManager_Config"
 require "RegionManager_ZombieModules"
 require "RegionManager_ZombieShared"
 local ZombieVault = require "RegionManager_ZombieVault"
+local ZombieWallClimb = require "RegionManager_ZombieWallClimb"
 
 -- Debug logging gate. Set via sandbox RegionManager.DebugMode; cached at boot
 -- so the per-tick hot paths don't pay SandboxVars lookup cost on every call.
@@ -541,7 +542,7 @@ local function onZombieUpdate(zombie)
 
     local data = trackedZombies[zombie]
     if data and data.moduleDef.externalCombat then return end
-    local vaulting = ZombieVault.update(zombie, tickCounter)
+    local vaulting = ZombieWallClimb.update(zombie) or ZombieVault.update(zombie, tickCounter)
     if not data then
         return
     end
@@ -847,6 +848,7 @@ end
 Events.OnZombieUpdate.Add(onZombieUpdate)
 Events.OnZombieCreate.Add(function(zombie)
     ZombieVault.forget(zombie)
+    ZombieWallClimb.forget(zombie)
     local old = trackedZombies[zombie]
     if old then removeTrackedZombie(zombie, old) end
     discoveries[zombie] = nil
@@ -861,6 +863,7 @@ Events.OnZombieCreate.Add(function(zombie)
 end)
 Events.OnZombieDead.Add(function(zombie)
     ZombieVault.forget(zombie)
+    ZombieWallClimb.forget(zombie)
     local data = trackedZombies[zombie]
     if data then removeTrackedZombie(zombie, data) end
     discoveries[zombie] = nil

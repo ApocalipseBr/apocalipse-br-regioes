@@ -53,6 +53,9 @@ local Apocalipse_TSY_ClusterEvents = {}
 
 local Apocalipse_TSY_CachedWorldHours = 0
 local Apocalipse_TSY_TickCounter = 0
+-- Tick deadlines belong to this client session, not the zombie's mod data.
+local Apocalipse_TSY_NextCheck = setmetatable({}, { __mode = "k" })
+local Apocalipse_TSY_IgnoreAlert = setmetatable({}, { __mode = "k" })
 
 -- FRAME CACHE — populated once per tick, read per-zombie (eliminates per-zombie per-frame calls)
 local Apocalipse_TSY_CachedPlayer = nil
@@ -238,7 +241,22 @@ local function Apocalipse_TSY_PlayFarScream(zombie, voiceIndex, dist, vars)
     local sq = zombie:getSquare()
     if sq then
         getSoundManager():PlayWorldSound(soundName, sq, 0, vol, 1.0, false)
+        if RegionManager and RegionManager.Log then
+            RegionManager.Log("Screams", "Requested long-range sound " .. soundName)
+        end
     end
+end
+
+local function Apocalipse_TSY_SuppressesSprinterScreams(zombie, modData)
+    -- An external mod can reserve a zombie's audio by setting this local modData flag.
+    if modData.Apocalipse_TSY_SuppressSprinterScreams or modData.Apocalipse_TSY_IsModuleZombie then
+        return true
+    end
+
+    -- The outfit can already identify a boss before managed-zombie confirmation arrives.
+    local modules = RegionManager and RegionManager.ZombieModules
+    return modules and modules.hasRegisteredOutfits()
+        and modules.getByOutfit(zombie:getOutfitName()) ~= nil
 end
 
 local function Apocalipse_TSY_ScheduleNearScream(zombie, voiceIndex, vars)
@@ -263,8 +281,8 @@ local function Apocalipse_TSY_ScheduleNearScream(zombie, voiceIndex, vars)
     local vol = globalVol * nearMult * periodMult
 
     Apocalipse_TSY_Delay(function()
-        if zombie and not zombie:getModData().Apocalipse_TSY_IsModuleZombie
-            and not zombie:isDead() and (not zombie.isFakeDead or not zombie:isFakeDead()) and
+        if zombie and not zombie:isDead() and (not zombie.isFakeDead or not zombie:isFakeDead()) and
+            not Apocalipse_TSY_SuppressesSprinterScreams(zombie, zombie:getModData()) and
             (not zombie.isOnFloor or not zombie:isOnFloor()) then
             if useWorld then
                 local sq = zombie:getSquare()
@@ -273,6 +291,9 @@ local function Apocalipse_TSY_ScheduleNearScream(zombie, voiceIndex, vars)
                 end
             else
                 zombie:playSound(soundName)
+            end
+            if RegionManager and RegionManager.Log then
+                RegionManager.Log("Screams", "Requested close-range sound " .. soundName)
             end
         end
     end, Apocalipse_TSY_NearDelayTicks)
@@ -297,15 +318,14 @@ local function Apocalipse_TSY_TriggerAlert(playerObj, vars, screamingZombie)
 
     -- Mark the screaming zombie to ignore this alert temporarily
     if screamingZombie then
-        local modData = screamingZombie:getModData()
-        modData.Apocalipse_TSY_IgnoreAlertUntil = Apocalipse_TSY_TickCounter + 100
+        Apocalipse_TSY_IgnoreAlert[screamingZombie] = Apocalipse_TSY_TickCounter + 100
     end
 
     local x = playerObj:getX()
     local y = playerObj:getY()
 
     -- Reduced to single pulse to prevent animation thrashing
-    addSound(playerObj, x, y, 0, radius, radius)
+    addSound(playerObj, x, y, math.floor(playerObj:getZ()), radius, radius)
 end
 
 -- Use public IsoZombie API: SPEED_SPRINTER == 1.
@@ -314,50 +334,30 @@ local function Apocalipse_TSY_IsSprinter(zombie)
 end
 
 local function Apocalipse_TSY_OnZombieUpdate(zombie)
+    local player = Apocalipse_TSY_CachedPlayer
+    if not zombie or not player or not Apocalipse_TSY_CachedTimeAllowed then return end
 
-    if not zombie or zombie:isDead() or (zombie.isFakeDead and zombie:isFakeDead()) then
-        return
-    end
-
-    if zombie.getVehicle and zombie:getVehicle() ~= nil then
-        return
-    end
-
-    -- 2. Single modData access (original had a duplicate call that shadowed the first — bug fixed)
-    local modData = zombie:getModData()
-
-    -- 3. TickRate throttle BEFORE IsSprinter — avoids the Java bridge call N-1 frames out of every N
+    -- Sample independently of the vault and wall-climb update hooks.
     local tickRate = Apocalipse_TSY_CachedTickRate
     if tickRate > 1 then
-        local nextTick = modData.Apocalipse_TSY_NextTick or 0
+        local nextTick = Apocalipse_TSY_NextCheck[zombie] or 0
         if Apocalipse_TSY_TickCounter < nextTick then
             return
         end
-        modData.Apocalipse_TSY_NextTick = Apocalipse_TSY_TickCounter + tickRate
+        Apocalipse_TSY_NextCheck[zombie] = Apocalipse_TSY_TickCounter + tickRate
     end
 
-    -- 4. Permanent done flag: zombie exhausted all screams, skip with a single bool read
+    if zombie:isDead() or (zombie.isFakeDead and zombie:isFakeDead())
+        or (zombie.getVehicle and zombie:getVehicle() ~= nil) then
+        return
+    end
+
+    local modData = zombie:getModData()
     if modData.Apocalipse_TSY_Done then
         return
     end
 
-    -- 5. Frame-cached checks — zero call overhead
-    if not Apocalipse_TSY_CachedTimeAllowed then
-        return
-    end
-
-    local player = Apocalipse_TSY_CachedPlayer
-    if not player then
-        return
-    end
-
-    -- 6. Skip registered module zombies (bosses) — they have their own sound system
-    if modData.Apocalipse_TSY_IsModuleZombie then
-        return
-    end
-
-    -- Skip if zombie should ignore alerts (recently screamed)
-    if modData.Apocalipse_TSY_IgnoreAlertUntil and Apocalipse_TSY_TickCounter < modData.Apocalipse_TSY_IgnoreAlertUntil then
+    if Apocalipse_TSY_TickCounter < (Apocalipse_TSY_IgnoreAlert[zombie] or 0) then
         return
     end
 
@@ -383,7 +383,6 @@ local function Apocalipse_TSY_OnZombieUpdate(zombie)
         return
     end
 
-    -- 9. IsSprinter — pure modData flag read (zero Java-bridge cost)
     if not Apocalipse_TSY_IsSprinter(zombie) then
         return
     end
@@ -395,8 +394,10 @@ local function Apocalipse_TSY_OnZombieUpdate(zombie)
         return
     end
 
+    if Apocalipse_TSY_SuppressesSprinterScreams(zombie, modData) then return end
+
     -- 11. LOS raycast — most expensive call; reached only when truly in range
-    if not zombie:CanSee(player) then
+    if not zombie:getSquare() or not zombie:CanSee(player) then
         return
     end
 
@@ -427,17 +428,16 @@ local function Apocalipse_TSY_OnZombieUpdate(zombie)
 
     if not modData.Apocalipse_TSY_HasFarScreamed then
 
-        if dist > Apocalipse_TSY_NearRange then
-            if ZombRand(0, 100) <= screechChance then
-                if Apocalipse_TSY_CanClusterScream(x, y, timeNow, vars) then
-                    Apocalipse_TSY_PlayFarScream(zombie, voiceIndex, dist, vars)
-                    Apocalipse_TSY_RegisterClusterScream(x, y, timeNow)
-                    Apocalipse_TSY_TriggerAlert(player, vars, zombie)
+        if dist > Apocalipse_TSY_NearRange and screechChance > 0 then
+            if not Apocalipse_TSY_CanClusterScream(x, y, timeNow, vars) then return end
+            if ZombRand(0, 100) < screechChance then
+                Apocalipse_TSY_PlayFarScream(zombie, voiceIndex, dist, vars)
+                Apocalipse_TSY_RegisterClusterScream(x, y, timeNow)
+                Apocalipse_TSY_TriggerAlert(player, vars, zombie)
 
-                    totalAny = totalAny + 1
-                    modData.Apocalipse_TSY_LastAnyScreamTime = timeNow
-                    modData.Apocalipse_TSY_ScreamCount = totalAny
-                end
+                totalAny = totalAny + 1
+                modData.Apocalipse_TSY_LastAnyScreamTime = timeNow
+                modData.Apocalipse_TSY_ScreamCount = totalAny
             end
         end
 
@@ -446,19 +446,20 @@ local function Apocalipse_TSY_OnZombieUpdate(zombie)
     else
 
         if enableNearScream and not modData.Apocalipse_TSY_HasNearScreamed and dist <= Apocalipse_TSY_NearRange then
-            if Apocalipse_TSY_CanClusterScream(x, y, timeNow, vars) then
-                Apocalipse_TSY_ScheduleNearScream(zombie, voiceIndex, vars)
-                Apocalipse_TSY_RegisterClusterScream(x, y, timeNow)
+            modData.Apocalipse_TSY_HasEnteredNearRange = true
+            if not Apocalipse_TSY_CanClusterScream(x, y, timeNow, vars) then return end
+            Apocalipse_TSY_ScheduleNearScream(zombie, voiceIndex, vars)
+            Apocalipse_TSY_RegisterClusterScream(x, y, timeNow)
 
-                totalAny = totalAny + 1
-                modData.Apocalipse_TSY_LastAnyScreamTime = timeNow
-                modData.Apocalipse_TSY_ScreamCount = totalAny
-            end
+            totalAny = totalAny + 1
+            modData.Apocalipse_TSY_LastAnyScreamTime = timeNow
+            modData.Apocalipse_TSY_ScreamCount = totalAny
             modData.Apocalipse_TSY_HasNearScreamed = true
 
         else
 
-            local readyForChase = modData.Apocalipse_TSY_HasNearScreamed or (not enableNearScream)
+            local readyForChase = modData.Apocalipse_TSY_HasEnteredNearRange
+                or modData.Apocalipse_TSY_HasNearScreamed or not enableNearScream
 
             if readyForChase and dist > Apocalipse_TSY_NearRange then
 
@@ -478,19 +479,17 @@ local function Apocalipse_TSY_OnZombieUpdate(zombie)
                     end
                 end
 
-                if cooldown and cooldown > 0 and timeNow - lastChase >= cooldown and chaseChance and chaseChance > 0 then
-                    local roll = ZombRand(0, 100)
-                    if roll <= chaseChance then
-                        if Apocalipse_TSY_CanClusterScream(x, y, timeNow, vars) then
-                            Apocalipse_TSY_PlayFarScream(zombie, voiceIndex, dist, vars)
-                            Apocalipse_TSY_RegisterClusterScream(x, y, timeNow)
-                            Apocalipse_TSY_TriggerAlert(player, vars, zombie)
+                if timeNow - lastChase >= cooldown and chaseChance > 0
+                    and Apocalipse_TSY_CanClusterScream(x, y, timeNow, vars) then
+                    modData.Apocalipse_TSY_LastChaseTime = timeNow
+                    if ZombRand(0, 100) < chaseChance then
+                        Apocalipse_TSY_PlayFarScream(zombie, voiceIndex, dist, vars)
+                        Apocalipse_TSY_RegisterClusterScream(x, y, timeNow)
+                        Apocalipse_TSY_TriggerAlert(player, vars, zombie)
 
-                            totalAny = totalAny + 1
-                            modData.Apocalipse_TSY_LastChaseTime = timeNow
-                            modData.Apocalipse_TSY_LastAnyScreamTime = timeNow
-                            modData.Apocalipse_TSY_ScreamCount = totalAny
-                        end
+                        totalAny = totalAny + 1
+                        modData.Apocalipse_TSY_LastAnyScreamTime = timeNow
+                        modData.Apocalipse_TSY_ScreamCount = totalAny
                     end
                 end
             end
@@ -499,10 +498,13 @@ local function Apocalipse_TSY_OnZombieUpdate(zombie)
 end
 
 local function Apocalipse_TSY_OnZombieDead(zombie)
+    Apocalipse_TSY_NextCheck[zombie] = nil
+    Apocalipse_TSY_IgnoreAlert[zombie] = nil
     local modData = zombie:getModData()
     modData.Apocalipse_TSY_VoiceIndex = nil
     modData.Apocalipse_TSY_HasFarScreamed = nil
     modData.Apocalipse_TSY_HasNearScreamed = nil
+    modData.Apocalipse_TSY_HasEnteredNearRange = nil
     modData.Apocalipse_TSY_LastChaseTime = nil
     modData.Apocalipse_TSY_LastAnyScreamTime = nil
     modData.Apocalipse_TSY_ScreamCount = nil
@@ -512,6 +514,11 @@ local function Apocalipse_TSY_OnZombieDead(zombie)
 end
 
 local function Apocalipse_TSY_OnGameStart()
+    Apocalipse_TSY_TickCounter = 0
+    Apocalipse_TSY_NextCheck = setmetatable({}, { __mode = "k" })
+    Apocalipse_TSY_IgnoreAlert = setmetatable({}, { __mode = "k" })
+    Apocalipse_TSY_ClusterEvents = {}
+    Apocalipse_TSY_CachedPlayer = nil
     Apocalipse_TSY_ClimateManager = getClimateManager()
     Apocalipse_TSY_CachedWorldHours = getGameTime():getWorldAgeHours()
 end
