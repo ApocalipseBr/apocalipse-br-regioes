@@ -214,11 +214,7 @@ function RegionManager.ZombieModuleClient.initZombie(zombie, moduleId, opts)
         lastRedirectTick = 0,
         -- Convergence hints: self-heal outfit/toughness if they drift
         expectedOutfit = opts and opts.expectedOutfit or nil,
-        expectedToughness = opts and opts.expectedToughness or nil,
-        -- Cached smash target (window or door). Invalidated after each smash
-        -- attempt so we only pay the instanceof() storm once per hit.
-        cachedSmashWindow = nil,
-        cachedSmashDoor = nil
+        expectedToughness = opts and opts.expectedToughness or nil
     }
     trackedZombies[zombie] = data
     if moduleDef.onHitZombie then
@@ -510,118 +506,28 @@ end
 -- Only runs on the owning client (zombie:isLocal()).
 -- ============================================================================
 
---- Damage or destroy a window the zombie is adjacent to.
----@param zombie IsoZombie
----@param window IsoWindow
-local function smashWindow(zombie, window)
-    if not window then
-        return
-    end
-    local sq = window:getSquare()
-    if isClient() and sq then
-        local player = getPlayer()
-        sendClientCommand(player, "Apocalipse_TSY", "ForceWindowThump", {
-            zombieID = zombie:getOnlineID(),
-            pid = RegionManager.Shared.GetReliablePID(zombie),
-            x = sq:getX(),
-            y = sq:getY(),
-            z = sq:getZ()
+local function smashObstacle(zombie, data, behavior, player, target)
+    local obstacle, kind = RegionManager.ZombieModules.resolveSmashTarget(zombie, target)
+    if not kind then return end
+    local square = obstacle:getSquare()
+    local index = obstacle:getObjectIndex()
+    if not square or index < 0 then return end
+
+    if isClient() then
+        if data.onlineID < 0 then return end
+        sendClientCommand(player, "Apocalipse_TSY", "SmashObstacle", {
+            zombieID = data.onlineID,
+            pid = data.pid,
+            x = square:getX(),
+            y = square:getY(),
+            z = square:getZ(),
+            index = index,
+            kind = kind,
         })
-        return
+    else
+        RegionManager.ZombieModules.damageSmashTarget(obstacle, kind, behavior)
     end
-
-    -- Local fallback (single-player/offline)
-    -- Destroy barricade first, then the window itself
-    local barricade = window:getBarricadeForCharacter(zombie)
-    if barricade then
-        barricade:Damage(50)
-        return
-    end
-    -- If the window has glass / is not broken, smash it
-    if not window:isSmashed() then
-        window:smashWindow()
-        return
-    end
-    -- Broken and no barricade: the path should be clear now
-end
-
---- Damage a door / barricaded door the zombie is adjacent to.
---- In MP, sends a server-authoritative thump command so door HP changes always sync.
---- In SP/local fallback, calls door:Thump(zombie) directly.
----@param zombie IsoZombie
----@param door IsoThumpable|IsoDoor
-local function smashDoor(zombie, door)
-    if not door then
-        return
-    end
-    local sq = door:getSquare()
-    if isClient() and sq then
-        local player = getPlayer()
-        sendClientCommand(player, "Apocalipse_TSY", "ForceDoorThump", {
-            zombieID = zombie:getOnlineID(),
-            pid = RegionManager.Shared.GetReliablePID(zombie),
-            x = sq:getX(),
-            y = sq:getY(),
-            z = sq:getZ()
-        })
-        return
-    end
-
-    -- Local fallback (single-player/offline)
-    door:Thump(zombie)
-end
-
-local function isEligibleObstacle(obj, thumper)
-    if not obj then
-        return false
-    end
-    -- Use vanilla target resolution. This naturally skips already-broken
-    -- windows/doors that have no barricade left, while still accepting
-    -- smashed windows that are still barricaded.
-    local ok, thumpable = pcall(function()
-        return obj:getThumpableFor(thumper)
-    end)
-    return ok and thumpable ~= nil
-end
-
---- Scan the zombie's current square and adjacent squares for obstacles.
---- Returns the first window or door found, or nil.
----@param zombie IsoZombie
----@return IsoWindow|nil, IsoThumpable|IsoDoor|nil
-local function findAdjacentObstacle(zombie)
-    local sq = zombie:getSquare()
-    if not sq then
-        return nil, nil
-    end
-
-    -- Check objects on the zombie's square and immediate neighbours
-    local squares = {sq}
-    local dirs = {IsoDirections.N, IsoDirections.S, IsoDirections.W, IsoDirections.E}
-    for _, dir in ipairs(dirs) do
-        local adj = sq:getAdjacentSquare(dir)
-        if adj then
-            squares[#squares + 1] = adj
-        end
-    end
-
-    for _, checkSq in ipairs(squares) do
-        local objects = checkSq:getObjects()
-        if objects then
-            for j = 0, objects:size() - 1 do
-                local obj = objects:get(j)
-                if obj then
-                    if instanceof(obj, "IsoWindow") and isEligibleObstacle(obj, zombie) then
-                        return obj, nil
-                    end
-                    if (instanceof(obj, "IsoDoor") or (instanceof(obj, "IsoThumpable") and obj:isDoor())) and
-                        isEligibleObstacle(obj, zombie) then
-                        return nil, obj
-                    end
-                end
-            end
-        end
-    end
-    return nil, nil
+    data.nextSmashTick = tickCounter + (behavior.smashCooldownTicks or 60)
 end
 
 -- ============================================================================
@@ -654,15 +560,24 @@ local function onZombieUpdate(zombie)
         return
     end
 
-    -- Throttle expensive per-zombie processing to reduce per-frame pressure.
+    local moduleDef = data.moduleDef
+    local behavior = moduleDef.behavior or {}
+    local localOwner = not vaulting and zombie:isLocal()
+    local thumpTarget = localOwner and behavior.smashObstacles and zombie:getThumpTarget()
+    if thumpTarget and tickCounter >= (data.nextSmashTick or 0) then
+        local player = getPlayer()
+        if player and not player:isDead() and getDistSq(zombie, player) <= (behavior.detectionRange or 80) ^ 2 then
+            smashObstacle(zombie, data, behavior, player, thumpTarget)
+        end
+    end
+
+    -- Throttle expensive per-zombie processing independently of obstacle hits.
     data.nextProcessTick = data.nextProcessTick or 0
     if tickCounter < data.nextProcessTick then
         return
     end
     data.nextProcessTick = tickCounter + ZOMBIE_UPDATE_INTERVAL_TICKS
 
-    local moduleDef = data.moduleDef
-    local behavior = moduleDef.behavior or {}
     local sounds = moduleDef.sounds or {}
     local detectionRange = behavior.detectionRange or 80
 
@@ -765,55 +680,12 @@ local function onZombieUpdate(zombie)
     -- Periodic sounds (roars, etc.)
     playPeriodicSounds(zombie, data)
 
-    -- AI redirect to player (only owning client)
-    if behavior.redirectToPlayer and not vaulting and zombie:isLocal() then
+    -- Let the zombie finish thumping before redirecting its path.
+    if behavior.redirectToPlayer and localOwner and not thumpTarget then
         local cooldown = behavior.redirectCooldownTicks or 300
         if (tickCounter - data.lastRedirectTick) >= cooldown then
             zombie:pathToLocationF(player:getX(), player:getY(), player:getZ())
             data.lastRedirectTick = tickCounter
-        end
-
-        -- Obstacle smashing: if the zombie is stuck on a window/door, break
-        -- through it and re-redirect to the player.
-        if behavior.smashObstacles then
-            local smashCooldown = behavior.smashCooldownTicks or 10
-            if not data.lastSmashTick then
-                data.lastSmashTick = 0
-            end
-            if (tickCounter - data.lastSmashTick) >= smashCooldown then
-                -- Vanilla tracks door/window banging via thumpTarget, not
-                -- via getTarget(). A zombie can keep targeting the player
-                -- while simultaneously thumping an obstacle in the way.
-                local isStuck = false
-                local thumpTarget = nil
-                local ok, result = pcall(function()
-                    return zombie:getThumpTarget()
-                end)
-                if ok then
-                    thumpTarget = result
-                end
-                if thumpTarget then
-                    isStuck = true
-                else
-                    local window, door = findAdjacentObstacle(zombie)
-                    isStuck = window ~= nil or door ~= nil
-                end
-                if isStuck then
-                    local window = nil
-                    local door = nil
-                    window, door = findAdjacentObstacle(zombie)
-                    if window then
-                        smashWindow(zombie, window)
-                        data.lastSmashTick = tickCounter
-                    elseif door then
-                        smashDoor(zombie, door)
-                        data.lastSmashTick = tickCounter
-                    end
-                    -- Re-redirect immediately after clearing obstacle
-                    zombie:pathToLocationF(player:getX(), player:getY(), player:getZ())
-                    data.lastRedirectTick = tickCounter
-                end
-            end
         end
     end
 end

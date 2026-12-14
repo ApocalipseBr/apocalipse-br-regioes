@@ -1,8 +1,8 @@
-# Zombie population additions (42.18)
+# Zombie population control (42.18)
 
 `media/lua/server/RegionManager_Population.lua` is a separate server module.
-It adds zombies toward an explicit regional target scaled by loaded chunk
-coverage. The server measures coverage and checks walking routes without
+It adds or removes zombies based on an explicit regional target scaled by loaded
+chunk coverage. The server measures coverage and checks walking routes without
 requesting chunk loads.
 
 ## Configure a region
@@ -39,14 +39,14 @@ allowance must be whole numbers; invalid values prevent submission.
 
 | Property | Meaning/default |
 | --- | --- |
-| `zombiePopulationTarget` | Positive count enables this module for a region; absent means no population additions |
+| `zombiePopulationTarget` | Positive count enables population control for a region; absent or zero disables it |
 | `zombiePopulationBudget` | Total successful additions allowed for the region ID across unloads and server restarts, capped at 5000. Defaults to the region target |
 | `zombiePopulationInterval` | Minimum real seconds between additions in that region; default 30, minimum 1 |
 | `zombieRespawn` | True permits repeated top-ups within the remaining budget; otherwise the encounter permanently stops once its target is observed or that many zombies have been added |
 
-The region target is capped at 500. Each coverage pass computes
+The region target is capped at 5000. Each coverage pass computes
 `floor(target × covered tiles ÷ region tiles)`. A target of 10 with half the
-region covered allows up to five living zombies on the configured floor.
+region covered allows up to five living zombies at ground level (`z=0`).
 Coverage includes the in-bounds tiles of loaded chunks connected to at least
 one nearby player through adjacent loaded chunks. Walking validation checks
 each proposed spawn separately. Saved density fields have no effect.
@@ -56,25 +56,30 @@ No existing example region is automatically opted in. Setting
 
 ## Activation and monitoring
 
-Each tick advances at most one region job, round-robin. Registry discovery
-also inspects at most one region entry per tick, using resumable `pairs`
-iterators (PZ Kahlua has no global `next`). Loading/reloading regions
-replaces the registered table and cancels all old queued work. Jobs use server
-players, server chunk lookups and server zombie objects; no client can enable
-spawning by claiming a region is loaded.
+Each tick advances at most one region job. Regions with active bookkeeping
+or placement share three out of every four turns while there are regions
+waiting for chunks to stream in after an entry. Those waiting regions share
+the fourth turn and rejoin active work once covered. Each group runs
+round-robin and uses every turn when the other group is empty. Loading or
+reloading regions replaces the registered table and cancels old work.
 
-A living nearby player within two floors activates the initial scan. The first
-addition becomes eligible 30 real seconds after that scan starts. Each
+The existing client zone-entry callback reports the region ID for regions with
+a population target. The server verifies the registered policy and the living
+player's position within the region before queuing the job. Duplicate entries
+share the same scan. A region with no nearby players, coverage, or tracked
+zombies retires from the queue until the next verified entry.
+
+The first addition becomes eligible 30 real seconds after the scan starts. Each
 coverage pass starts from nearby players' chunks and visits neighboring loaded
 chunks in batches. Each census pass visits squares from a completed coverage
-pass and skips chunks that have unloaded since. Living zombies on the region's
-floor enter a reference set that deduplicates repeated observations. Placement
+pass and skips chunks that have unloaded since. Living zombies at `z=0` enter
+a reference set that deduplicates repeated observations. Placement
 can start while the census is still running.
 
 Once initialized, bookkeeping continues independently of spawn attempts,
 intervals, target completion and lifetime allowance. Maintenance alternates with
 placement work, rotating through rolling chunk coverage checks, stale-reference
-pruning and a slower rolling tile scan. Tile scans keep their cursor across
+pruning and a rolling tile scan. Tile scans keep their cursor across
 spawns and loop continuously; a new spawn does not start a new regional census.
 Each tile's initial object-list length limits its scan, so arrivals cannot extend
 it indefinitely. Local or unrelated list changes do not abort bookkeeping.
@@ -88,6 +93,14 @@ pruning also removes dead zombies if the callback was missed, zombies leaving
 the bounds/floor, detached objects and changed online-ID/outfit incarnations.
 Pruning checks the current square against the live cell without calling
 `getMovingObjectIndex()`, which performs a linear square-list search in Java.
+
+After the initial census, the server gradually despawns eligible tracked zombies
+while the count exceeds a positive loaded target. By default, at most one
+despawn occurs per second across all regions. Reanimated players, zombies
+with targets, and zombies within 24 tiles of any living player are skipped.
+Despawn does not spend or refund the region's lifetime spawn allowance and
+works when replenishment is disabled. Clients remove the matching zombie
+when notified by the server.
 
 Streaming updates the covered target on subsequent passes. A missing chunk
 skips that part of the scan or rejects the candidate at placement. Background
@@ -107,7 +120,7 @@ or old zombie-list contents.
 
 ## Placement rules
 
-- Spawn only at the region's configured z level, on loaded, solid-floor,
+- Spawn only at `z=0`, on loaded, solid-floor,
   unoccupied, non-water squares; reject stairs and vehicle intersections.
 - Reject native safehouses and same-floor `noZombies` region overlaps.
   `noZombies` is an exclusion for additions, not removal of existing zombies.
@@ -150,17 +163,17 @@ rebuilds formerly-water terrain, explicitly call the server-side
 
 ## Work budgets and freshness
 
-Global settings live in `RegionManager.Config.Population`. The initial scan visits at most `CensusSquaresPerStep=32` squares and
-read at most
-`CensusObjectsPerStep=64` moving objects per scheduled step, also bounded by
-`ChunkProbesPerStep=8`. A resumed crowded square uses another square visit;
-non-zombie objects consume the same object budget. Missing squares inside a
-loaded chunk contribute zero. The regional census uses the existing negative
-water cache. Initial census and placement alternate when there is placement
-work to do, and the census can also use otherwise idle placement turns.
-After initialization, `MaintenanceSquaresPerStep=4` and
-`MaintenanceObjectsPerStep=16` throttle tile scanning. Other maintenance turns
-probe at most eight chunks or prune at most `MembersPerStep=8` references.
+Global settings live in `RegionManager.Config.Population`. Each initial or
+rolling tile-scan turn uses `CensusBudgetMs=5` of wall-clock time. The scanner
+checks the clock after each moving object, finished tile, or skipped chunk and
+resumes the saved cursor on the next scan turn. Resuming a crowded tile includes
+reopening its square and moving-object list, and at least one pending object is
+processed per turn. A single unit of work can carry the turn past 5 ms because
+native calls run to completion. Non-zombie objects also consume scan time.
+Missing squares inside a loaded chunk contribute zero. The regional census
+uses the existing negative water cache. The initial census can use idle
+placement turns. Other maintenance turns probe at most eight chunks or prune
+at most `MembersPerStep=8` references.
 Only one region advances per tick. After initialization its selected turns
 alternate between maintenance and placement, and maintenance rotates its three
 tasks, so a tile-scan turn normally occurs every six selected region turns.
@@ -183,7 +196,7 @@ one-second spacing between spawn requests, in addition to the region interval.
 Successful result-list sizes are charged to the persisted allowance.
 
 Coverage, scanning, search and placement have no elapsed-time expiry. Work can
-span as many ticks as needed under the fixed operation budgets. The 30-second
+span as many ticks as needed under their respective budgets. The 30-second
 first-addition delay, retry delay, region addition interval and global spawn
 spacing remain pacing controls. Search restarts when its player anchor changes
 tile, and player-safety scanning restarts when the player-list size changes.
@@ -222,15 +235,20 @@ local status = RegionManager.Population.GetStatus("population_example")
 -- phase, reason, target, issued, budget, observed, cachedWaterTiles,
 -- loadedTarget, loadedTiles, scanStarted, censusTiles, censusElapsedMs, ready,
 -- searchNodes, expandedNodes,
--- maintenancePhase (1=coverage, 2=prune, 3=tiles); nil for an unmanaged region.
+-- maintenancePhase (1=coverage, 2=prune, 3=tiles); status is nil before an accepted entry.
 -- observed is the current reference-array length, not a partial-pass count.
 ```
 
 Enable **Debug logs** in the RegionManager sandbox page (`DebugMode`, default
 false) for registration, initial scan start/completion, rolling scan progress, pause reasons and
 successful additions through the existing `RegionManager.Log` logging path.
-Progress is logged at most once every five seconds within a regional scan pass,
-including tracked/target, finished tiles and elapsed milliseconds. Repeated pause
+Progress is logged at most once every five seconds per region across scan passes.
+`tracked 3/5 (loaded target), configuredTarget=10, loadedTiles=512/1024`
+means three tracked zombies against a loaded target of five. `tiles` is the
+number of tiles finished in the current scan pass, and `elapsedMs` is the wall
+time since that pass started. A count below the loaded target allows placement
+to proceed subject to the other spawn checks. A surplus suppresses additions.
+Pruning removes invalid or departed references. Repeated pause
 reasons are suppressed until the reason changes or initialization restarts.
 Population logs are server-side;
 map-form and PvP diagnostics are client-side.
@@ -248,8 +266,8 @@ missing floors, vehicles, collision, safehouses, other players, and per-tick wor
 limits. It also exercises pathable door/window/fence edges, north/west stair
 ascents and descents, distant-player search at ten ticks/second, partial neighbor
 expansion, live geometry revalidation and persistent floor-specific water
-exclusions. Local-census cases cover crowded tiles with one-object/one-square
-budgets, non-zombie objects, unrelated zombie-list churn, large incremental
+exclusions. Local-census cases cover time-budget checkpoints on crowded tiles,
+cheap tiles beyond the former square quota, non-zombie objects, unrelated zombie-list churn, large incremental
 scans, progress/completion logs and clipped chunk boundaries. Reference-set
 cases verify duplicate observations, movement ahead of the scanner, above-target
 counts, death callbacks and missed callbacks, bounded death removal across 12

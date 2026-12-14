@@ -1,20 +1,36 @@
--- Server-authoritative, bounded population additions. No chunk loading requests.
+-- Server-authoritative, bounded population control. No chunk loading requests.
 if not isServer() then return end
 require "RegionManager_Config"
 
 RegionManager.Population = {}
 local Population = RegionManager.Population
 local C = RegionManager.Config.Population
-local jobs, registry, discovery, discovering, cursor = {}, nil, nil, false, 0
+local jobs, registry = {}, nil
+local active, background, turn
 local saved, lastSpawn = nil, -math.huge
+local lastPrune = -math.huge
 -- Neither side of this reverse index keeps a zombie or region alive. In
 -- particular, its values must never contain entries that point back to zombies.
 local memberships = setmetatable({}, {__mode="k"})
 local deaths, deathHead, deathTail, deathQueued = {}, 1, 0, {}
 local function resetRuntime()
-    registry, jobs, cursor, discovery, discovering = nil, {}, 0, nil, false
+    registry, jobs = nil, {}
+    active, background, turn = {}, {}, 0
     memberships = setmetatable({}, {__mode="k"})
     deaths, deathHead, deathTail, deathQueued = {}, 1, 0, {}
+end
+
+local function enqueue(queue, job)
+    if queue.tail then queue.tail.nextJob = job
+    else queue.head = job end
+    queue.tail = job
+end
+
+local function dequeue(queue)
+    local job = queue.head
+    queue.head, job.nextJob = job.nextJob, nil
+    if not queue.head then queue.tail = nil end
+    return job
 end
 local directions = {{1,0,0},{0,1,0},{-1,0,0},{0,-1,0},
     {0,-1,1},{-1,0,1},{0,1,-1},{1,0,-1}}
@@ -82,8 +98,6 @@ local function policy(zone)
     local p, b = zone.properties, zone.bounds
     if not p or not b or p.noZombies or not finite(p.zombiePopulationTarget)
         or p.zombiePopulationTarget <= 0 then return nil end
-    local z = zone.region and zone.region.z or 0
-    if not finite(z) or z ~= math.floor(z) then return nil end
     for _, name in ipairs({"minX", "maxX", "minY", "maxY"}) do
         if not finite(b[name]) or b[name] < 0 or b[name] ~= math.floor(b[name]) then return nil end
     end
@@ -91,7 +105,7 @@ local function policy(zone)
     local target = math.floor(math.min(p.zombiePopulationTarget, C.MaxTarget))
     if target <= 0 then return nil end
     return {
-        target = target, z = z, bounds = b,
+        target = target, z = 0, bounds = b,
         budget = math.floor(number(p.zombiePopulationBudget, target, 0, C.MaxLifetimeBudget)),
         respawn = p.zombieRespawn == true,
         interval = number(p.zombiePopulationInterval, C.IntervalSeconds, 1, 86400) * 1000
@@ -139,7 +153,7 @@ local function remember(job, zombie)
     job.count = #job.members
 end
 
-function Population.OnZombieDead(zombie)
+local function queueMembershipRemoval(zombie)
     local regions = memberships[zombie]
     if not regions or deathQueued[zombie] then return end
     -- Detach the reverse set before traversing it: removals and later reuse of
@@ -150,6 +164,8 @@ function Population.OnZombieDead(zombie)
         onlineId=zombie:getOnlineID(),outfitId=zombie:getPersistentOutfitID()}
     deathQueued[zombie] = true
 end
+
+Population.OnZombieDead = queueMembershipRemoval
 
 local function drainDeaths()
     -- A death in many overlapping regions cannot cause an unbounded event loop.
@@ -170,8 +186,9 @@ local function drainDeaths()
     end
 end
 
-local function playerFor(job)
-    local p = job.playerId and getPlayerByOnlineID(job.playerId)
+local function playerFor(job, id)
+    id = id or job.playerId
+    local p = id and getPlayerByOnlineID(id)
     if not p or p:isDead() or not p:getSquare() then return nil end
     if math.abs(math.floor(p:getZ()) - job.policy.z) > 2
         or not near(job.policy.bounds, p:getX(), p:getY(), C.ActivationDistance) then return nil end
@@ -210,8 +227,7 @@ local function coverage(job, cell)
             end
             local p = players:get(w.playerIndex)
             w.playerIndex = w.playerIndex+1
-            if p and not p:isDead() and math.abs(math.floor(p:getZ())-job.policy.z) <= 2
-                and near(b,p:getX(),p:getY(),C.ActivationDistance) then
+            if p and not p:isDead() and near(b,p:getX(),p:getY(),C.ActivationDistance) then
                 local cx, cy = math.floor(p:getX()/8), math.floor(p:getY()/8)
                 w.minX, w.maxX = math.min(w.minX,cx-1), math.max(w.maxX,cx+1)
                 w.minY, w.maxY = math.min(w.minY,cy-1), math.max(w.maxY,cy+1)
@@ -225,6 +241,7 @@ local function coverage(job, cell)
         if not chunk or w.tiles == job.area then
             job.loadedChunks, job.loadedTiles, job.loadedSet = w.chunks, w.tiles, w.loaded
             job.loadedTarget = math.floor(job.policy.target*w.tiles/job.area)
+            job.hasNearbyPlayer = #w.queue > 0 or w.entered == true
             job.watch = nil
             return
         end
@@ -304,8 +321,9 @@ end
 
 local function excluded(zone, x, y, z, ownId)
     if not zone.bounds or not contains(zone.bounds, x, y) then return false end
-    if (zone.region and zone.region.z or 0) ~= z then return false end
-    if zone.properties and zone.properties.noZombies then return true end
+    if zone.properties and zone.properties.noZombies then
+        return (zone.region and zone.region.z or 0) == z
+    end
     -- One deterministic owner of overlapping spawn locations.
     local other = policy(zone)
     return other ~= nil and zone.region and tostring(zone.region.id) < ownId
@@ -325,7 +343,8 @@ local function nextCandidate(job, time)
     end
     job.candidate = {x = ZombRand(b.minX, b.maxX + 1), y = ZombRand(b.minY, b.maxY + 1)}
     local id = math.floor(job.candidate.x/8) .. ":" .. math.floor(job.candidate.y/8)
-    job.playerId = job.loadedSet[id]
+    local coveragePlayer = job.loadedSet[id]
+    if coveragePlayer and playerFor(job,coveragePlayer) then job.playerId = coveragePlayer end
     if knownWater(job.candidate.x,job.candidate.y,job.policy.z) then
         -- One random sample per scheduled step, even for all-water regions.
         -- Skip exclusion scans as well as engine queries for known water.
@@ -414,17 +433,33 @@ local function startCensus(job, time)
     local b = job.policy.bounds
     if not job.scanStarted then
         job.scanStarted = time
+        job.lastCensusLogAt = time
         job.cxMin, job.cxMax = math.floor(b.minX/8), math.floor(b.maxX/8)
         job.cyMin, job.cyMax = math.floor(b.minY/8), math.floor(b.maxY/8)
         job.area = (b.maxX-b.minX+1)*(b.maxY-b.minY+1)
     end
     -- The rolling square cursor retains no squares or lists. Only the region's
     -- deduplicated members array retains live zombie references.
-    job.census = {chunks=job.loadedChunks,chunkIndex=1,index=0,tiles=0,started=time,lastLog=time}
+    job.census = {chunks=job.loadedChunks,chunkIndex=1,index=0,tiles=0,started=time}
     if not job.ready then
         job.lastLoggedReason = nil
         RegionManager.Log("Population", job.id .. ": starting initial population bookkeeping, target=" .. job.policy.target)
     end
+end
+
+local function logCensus(job, time, message)
+    local scan = job.census
+    RegionManager.Log("Population", job.id .. ": " .. message .. ", tracked " .. #job.members
+        .. "/" .. job.loadedTarget .. " (loaded target), configuredTarget=" .. job.policy.target
+        .. ", loadedTiles=" .. job.loadedTiles .. "/" .. job.area
+        .. ", tiles=" .. scan.tiles .. ", elapsedMs=" .. (time-scan.started)
+        .. ", despawned=" .. (job.despawned or 0))
+    job.lastCensusLogAt = time
+end
+
+local function censusBudgetSpent(started)
+    local elapsed = now()-started
+    return elapsed < 0 or elapsed >= C.CensusBudgetMs
 end
 
 local function census(job, cell, time)
@@ -434,29 +469,23 @@ local function census(job, cell, time)
         scan.chunks = job.loadedChunks
         return
     end
-    local tiles, objects, probes = 0, 0, 0
     local checked, loaded
-    if time-scan.lastLog >= 5000 then
-        RegionManager.Log("Population", job.id .. ": population scan progress, tracked " .. #job.members
-            .. "/" .. job.policy.target .. ", tiles=" .. scan.tiles .. ", elapsedMs=" .. (time-scan.started))
-        scan.lastLog = time
+    if time-job.lastCensusLogAt >= 5000 then
+        logCensus(job,time,"population scan progress")
     end
-    local squareBudget = job.ready and C.MaintenanceSquaresPerStep or C.CensusSquaresPerStep
-    local objectBudget = job.ready and C.MaintenanceObjectsPerStep or C.CensusObjectsPerStep
-    while tiles < squareBudget do
+    local started = now()
+    repeat
         local chunk = scan.chunks[scan.chunkIndex]
         if not chunk then
+            local completedAt = now()
             if not job.ready then
-                RegionManager.Log("Population", job.id .. ": initial population scan complete, tracked " .. #job.members
-                    .. "/" .. job.policy.target .. ", tiles=" .. scan.tiles .. ", elapsedMs=" .. (time-scan.started))
+                logCensus(job,completedAt,"initial population scan complete")
                 job.ready = true
             end
-            startCensus(job,time)
+            startCensus(job,completedAt)
             return
         end
         if checked ~= chunk then
-            if probes >= C.ChunkProbesPerStep then return end
-            probes = probes + 1
             local id = chunk.cx .. ":" .. chunk.cy
             loaded = job.loadedSet[id] and cell:getChunkForGridSquare(chunk.cx*8,chunk.cy*8,job.policy.z) ~= nil
             checked = chunk
@@ -468,11 +497,11 @@ local function census(job, cell, time)
             local list = square and square:getMovingObjects()
             -- Freeze this tile's upper index so arrivals cannot extend the work.
             if not scan.limit then scan.limit = list and list:size() or 0 end
-            tiles = tiles + 1
             while list and scan.index < math.min(scan.limit,list:size()) do
-                if objects >= objectBudget then return end
                 remember(job,list:get(scan.index))
-                scan.index, objects = scan.index+1, objects+1
+                scan.index = scan.index+1
+                -- Always advance at least one entry after reopening a crowded square.
+                if censusBudgetSpent(started) then return end
             end
             scan.tiles = scan.tiles + 1
             scan.x = scan.x + 1
@@ -486,6 +515,68 @@ local function census(job, cell, time)
             scan.chunkIndex = scan.chunkIndex + 1
             scan.x, scan.y = nil, nil
         end
+    until censusBudgetSpent(started)
+end
+
+local function memberSquare(job, cell, entry)
+    local zombie = entry.zombie
+    if zombie:isDead() or zombie:getOnlineID() ~= entry.onlineId
+        or zombie:getPersistentOutfitID() ~= entry.outfitId
+        or math.floor(zombie:getZ()) ~= job.policy.z
+        or not contains(job.policy.bounds,math.floor(zombie:getX()),math.floor(zombie:getY())) then return nil end
+    local square = zombie:getCurrentSquare()
+    if not square then return nil end
+    local x, y, z = square:getX(), square:getY(), square:getZ()
+    local chunkId = math.floor(x/8) .. ":" .. math.floor(y/8)
+    if (not job.loadedSet or job.loadedSet[chunkId]) and cell:getGridSquare(x,y,z) == square then return square end
+end
+
+local function pruneDue(job, time)
+    return job.ready and job.loadedTarget > 0 and #job.members > job.loadedTarget
+        and time-lastPrune >= C.PruneSpacingMs
+end
+
+local function canDespawn(zombie)
+    return zombie:getOnlineID() ~= -1 and zombie:getTarget() == nil and not zombie:isReanimatedPlayer()
+end
+
+local function checkPruneCandidate(job, cell, time)
+    local candidate = job.pruneCandidate
+    local entry = candidate.entry
+    local zombie = entry.zombie
+    local square = job.positions[zombie] == entry and memberSquare(job,cell,entry)
+    if not pruneDue(job,time) or not square or not canDespawn(zombie)
+        or square:getX() ~= candidate.x or square:getY() ~= candidate.y then
+        job.pruneCandidate = nil
+        return
+    end
+    local players = getOnlinePlayers()
+    if candidate.playerCount ~= players:size() then
+        candidate.playerIndex, candidate.playerCount = 0, players:size()
+    end
+    -- Check the full player list in slices, using the same tile throughout.
+    for _ = 1, C.PlayersPerStep do
+        if candidate.playerIndex == candidate.playerCount then
+            job.pruneCandidate = nil
+            if not cell:getChunkForGridSquare(candidate.x,candidate.y,job.policy.z) then return end
+            local args = {id=entry.onlineId,outfit=entry.outfitId}
+            queueMembershipRemoval(zombie)
+            VirtualZombieManager.instance:removeZombieFromWorld(zombie)
+            removeMember(job,zombie)
+            job.despawned = (job.despawned or 0) + 1
+            lastPrune = time
+            sendServerCommand("RegionManager","PopulationZombieRemoved",args)
+            return
+        end
+        local player = players:get(candidate.playerIndex)
+        candidate.playerIndex = candidate.playerIndex + 1
+        if player and not player:isDead() then
+            local dx, dy = player:getX()-zombie:getX(), player:getY()-zombie:getY()
+            if dx*dx+dy*dy < C.MinPrunePlayerDistance*C.MinPrunePlayerDistance then
+                job.pruneCandidate = nil
+                return
+            end
+        end
     end
 end
 
@@ -494,8 +585,9 @@ local function maintain(job, cell, time)
     if job.maintenance == 1 then
         coverage(job,cell)
     elseif job.maintenance == 2 then
+        if job.pruneCandidate then checkPruneCandidate(job,cell,time) end
         for _ = 1, math.min(C.MembersPerStep,#job.members) do
-            local index = job.pruneIndex or 1
+            local index = job.memberIndex or 1
             if index > #job.members then index = 1 end
             local entry = job.members[index]
             if not entry then return end
@@ -503,18 +595,17 @@ local function maintain(job, cell, time)
             if entry.onlineId == -1 and zombie:getPersistentOutfitID() == entry.outfitId then
                 entry.onlineId = zombie:getOnlineID()
             end
-            local valid = not zombie:isDead() and zombie:getOnlineID() == entry.onlineId
-                and zombie:getPersistentOutfitID() == entry.outfitId
-                and math.floor(zombie:getZ()) == job.policy.z
-                and contains(job.policy.bounds,math.floor(zombie:getX()),math.floor(zombie:getY()))
-            if valid then
-                local square = zombie:getCurrentSquare()
-                local chunkId = square and math.floor(square:getX()/8) .. ":" .. math.floor(square:getY()/8)
-                valid = square ~= nil and (not job.loadedSet or job.loadedSet[chunkId])
-                    and cell:getGridSquare(square:getX(),square:getY(),square:getZ()) == square
+            local square = memberSquare(job,cell,entry)
+            if square then
+                job.memberIndex = index+1
+                if not job.pruneCandidate and pruneDue(job,time) and canDespawn(zombie) then
+                    job.pruneCandidate = {entry=entry,x=square:getX(),y=square:getY()}
+                    break
+                end
+            else
+                removeMember(job,zombie)
+                job.memberIndex = index
             end
-            if valid then job.pruneIndex = index+1
-            else removeMember(job,zombie); job.pruneIndex = index end
         end
     else
         census(job,cell,time)
@@ -549,7 +640,7 @@ local function spawn(job, cell, p, time)
         data.completed = data.issued >= job.policy.target
         data.nextAt = time + job.policy.interval
         RegionManager.Log("Population", job.id .. ": added " .. added .. ", observed " .. job.count
-            .. "/" .. job.policy.target .. ", issued " .. data.issued .. "/" .. job.policy.budget)
+            .. "/" .. job.loadedTarget .. " (loaded target), issued " .. data.issued .. "/" .. job.policy.budget)
     end
     suspend(job,time,added > 0 and "added" or "spawn rejected")
     job.nextAt = time + job.policy.interval
@@ -568,17 +659,15 @@ local function step(job, cell, time)
         end
     end
     if job.phase == "idle" then
-        if job.census and (not job.loadedTarget or data.issued >= job.policy.budget or (not job.policy.respawn and data.completed)
-            or (data.nextAt or 0) > time) then return false end
+        if not job.loadedTarget or data.issued >= job.policy.budget or (not job.policy.respawn and data.completed)
+            or (data.nextAt or 0) > time then return false end
         job.phase, job.playerIndex, job.playerId = "players", 0, nil
     end
     if job.phase == "players" then
         local players = getOnlinePlayers()
         for _ = 1, C.PlayersPerStep do
             if job.playerIndex >= players:size() then
-                if job.playerId then
-                    if job.census then job.attempts = 0; nextCandidate(job,time)
-                    else startCensus(job,time); job.phase = "idle" end
+                if job.playerId then job.attempts = 0; nextCandidate(job,time)
                 else suspend(job,time,"no relevant player") end
                 return
             end
@@ -636,19 +725,38 @@ local function step(job, cell, time)
     end
 end
 
-function Population.Tick()
+local function uncovered(job)
+    return job.loadedTiles == 0 and #job.members == 0 and job.phase == "idle"
+end
+
+local function advance(job, cell, time)
+    if not job.census then
+        startCensus(job,time)
+        return
+    end
+    -- An entered region without coverage may still be waiting for streaming.
+    if uncovered(job) then
+        coverage(job,cell)
+        return
+    end
+    job.monitorTurn = not job.monitorTurn
+    if job.monitorTurn then maintain(job,cell,time)
+    elseif step(job,cell,time) == false and not job.ready then census(job,cell,time) end
+end
+
+local function syncRegistry()
     if not C or C.Enabled == false then
         if registry then resetRuntime() end
-        return
+        return false
     end
     local current = RegionManager.Server and RegionManager.Server.registeredZones
     if not current then
         if registry then resetRuntime() end
-        return
+        return false
     end
     if registry ~= current then
         resetRuntime()
-        registry, jobs, cursor, discovery, discovering = current, {}, 0, tableCursor(current), true
+        registry = current
     end
     if not saved then
         saved = ModData.getOrCreate("RegionManager_Population")
@@ -656,54 +764,63 @@ function Population.Tick()
         saved.water = saved.water or {}
         saved.waterCount = saved.waterCount or 0
     end
-    -- Registration changes replace the table. Discover one entry per tick.
-    if discovering then
-        local id, zone = discovery()
-        if not id then discovering = false
-        else
-            local resolved = policy(zone)
-            if resolved then
-                id = tostring(id)
-                saved.regions[id] = saved.regions[id] or {issued=0,completed=false}
-                jobs[#jobs+1] = {id=id,policy=resolved,phase="idle",nextAt=0,
-                    members={},positions={},count=0,ready=false,pruneIndex=1}
-                RegionManager.Log("Population", id .. ": registered, effectiveTarget=" .. resolved.target
-                    .. ", budget=" .. resolved.budget .. ", issued=" .. saved.regions[id].issued
-                    .. ", respawn=" .. tostring(resolved.respawn))
-            end
-        end
+    return true
+end
+
+local function onClientCommand(module, command, player, args)
+    if module ~= "RegionManager" or command ~= "PopulationRegionEntered" then return end
+    if not player or player:isDead() or type(args) ~= "table" or type(args.id) ~= "string"
+        or not syncRegistry() then return end
+    local id = args.id
+    local zone = registry[id]
+    local job = jobs[id]
+    local resolved = job and job.policy or (zone and policy(zone))
+    if not resolved or not contains(resolved.bounds,player:getX(),player:getY()) then return end
+    if not job then
+        saved.regions[id] = saved.regions[id] or {issued=0,completed=false}
+        job = {id=id,policy=resolved,phase="idle",nextAt=0,
+            members={},positions={},count=0,ready=false}
+        jobs[id] = job
+        RegionManager.Log("Population", id .. ": registered, effectiveTarget=" .. resolved.target
+            .. ", budget=" .. resolved.budget .. ", issued=" .. saved.regions[id].issued
+            .. ", respawn=" .. tostring(resolved.respawn))
     end
-    if #jobs == 0 then return end
+    if job.watch then job.watch.entered = true end
+    if job.queued then return end
+    job.queued, job.hasNearbyPlayer = true, true
+    enqueue(active,job)
+end
+
+function Population.Tick()
+    if not syncRegistry() then return end
+    if not active.head and not background.head then return end
     drainDeaths()
-    cursor = cursor % #jobs + 1
     local cell = getCell()
-    if cell then
-        local job, time = jobs[cursor], now()
-        if job.census then
-            job.monitorTurn = not job.monitorTurn
-            if job.monitorTurn then
-                maintain(job,cell,time)
-                return
-            end
-        end
-        if step(job,cell,time) == false and job.census and not job.ready then census(job,cell,time) end
-    end
+    if not cell then return end
+    -- Reserve every fourth turn for regions waiting on streaming when both
+    -- queues have work. Either queue can use all turns when the other is empty.
+    turn = (turn + 1) % 4
+    local queue = active
+    if not active.head or (turn == 0 and background.head) then queue = background end
+    local job = dequeue(queue)
+    advance(job,cell,now())
+    if not uncovered(job) then enqueue(active,job)
+    elseif job.hasNearbyPlayer then enqueue(background,job)
+    else job.queued = false end
 end
 
 -- Scalar diagnostics; never expose retained zombie/square references.
 function Population.GetStatus(id)
-    for _, job in ipairs(jobs) do
-        if job.id == id then
-            return {phase=job.phase,reason=job.reason,target=job.policy.target,
-                issued=saved.regions[id].issued,budget=job.policy.budget,observed=#job.members,
-                ready=job.ready,maintenancePhase=job.maintenance,
-                loadedTarget=job.loadedTarget,loadedTiles=job.loadedTiles,scanStarted=job.scanStarted,
-                censusTiles=job.census and job.census.tiles,
-                censusElapsedMs=job.census and (now()-job.census.started),
-                cachedWaterTiles=saved.waterCount,searchNodes=job.search and job.search.size,
-                expandedNodes=job.search and job.search.expanded}
-        end
-    end
+    local job = jobs[id]
+    if not job then return nil end
+    return {phase=job.phase,reason=job.reason,target=job.policy.target,
+        issued=saved.regions[id].issued,budget=job.policy.budget,observed=#job.members,despawned=job.despawned or 0,
+        ready=job.ready,maintenancePhase=job.maintenance,
+        loadedTarget=job.loadedTarget,loadedTiles=job.loadedTiles,scanStarted=job.scanStarted,
+        censusTiles=job.census and job.census.tiles,
+        censusElapsedMs=job.census and (now()-job.census.started),
+        cachedWaterTiles=saved.waterCount,searchNodes=job.search and job.search.size,
+        expandedNodes=job.search and job.search.expanded}
 end
 
 -- Explicit maintenance escape hatch if an admin changes formerly-water terrain.
@@ -712,4 +829,5 @@ function Population.ClearWaterCache()
 end
 
 Events.OnTick.Add(Population.Tick)
+Events.OnClientCommand.Add(onClientCommand)
 Events.OnZombieDead.Add(Population.OnZombieDead)

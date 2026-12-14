@@ -34,9 +34,10 @@ local function toInt(value)
     return math.floor(value)
 end
 
+local population = RegionManager.Config.Population
 local populationFields = {
-    {key="zombiePopulationTarget", label="PopulationTarget", min=0, max=500, integer=true},
-    {key="zombiePopulationBudget", label="PopulationBudget", min=0, max=5000, integer=true},
+    {key="zombiePopulationTarget", label="PopulationTarget", min=0, max=population.MaxTarget, integer=true},
+    {key="zombiePopulationBudget", label="PopulationBudget", min=0, max=population.MaxLifetimeBudget, integer=true},
     {key="zombiePopulationInterval", label="PopulationInterval", min=1, max=86400}
 }
 
@@ -56,6 +57,133 @@ end
 function ISRegionMapFormPanel:render()
     ISPanel.render(self)
     self:clearStencilRect()
+end
+
+local ISRegionDetailsPanel = ISRegionMapFormPanel:derive("ISRegionDetailsPanel")
+local DETAILS_PAD = 8
+local DETAILS_LINE_HEIGHT = FONT_HGT_SMALL + 2
+local propertyLabels = {
+    announceEntry = "FlagAnnounceEntry",
+    announceExit = "FlagAnnounceExit",
+    message = "LblMessage",
+    sprinterChance = "LblSprinter",
+    shamblerChance = "LblShambler",
+    toughnessChance = "LblTough",
+    resistantChance = "LblResistant",
+    navigationChance = "LblDoorOpening",
+    hawkVisionChance = "LblHawkVision",
+    normalVisionChance = "LblNormalVision",
+    poorVisionChance = "LblPoorVision",
+    badVisionChance = "LblBadVision",
+    randomVisionChance = "LblRandomVision",
+    pinpointHearingChance = "LblPinpointHearing",
+    goodHearingChance = "LblGoodHearing",
+    normalHearingChance = "LblNormalHearing",
+    poorHearingChance = "LblPoorHearing",
+    badHearingChance = "LblBadHearing",
+    randomHearingChance = "LblRandomHearing",
+    zombieRespawn = "PopulationRespawn"
+}
+for _, field in ipairs(populationFields) do
+    propertyLabels[field.key] = field.label
+end
+
+local function appendWrapped(lines, text, width)
+    local manager = getTextManager()
+    for paragraph in (text .. "\n"):gmatch("([^\n]*)\n") do
+        local line = ""
+        for word in paragraph:gmatch("%S+") do
+            local candidate = line == "" and word or line .. " " .. word
+            if manager:MeasureStringX(UIFont.Small, candidate) <= width then
+                line = candidate
+            else
+                if line ~= "" then lines[#lines + 1] = line end
+                line = ""
+                if manager:MeasureStringX(UIFont.Small, word) <= width then
+                    line = word
+                else
+                    -- Split an overlong word using the same font metrics as the text renderer.
+                    for character in word:gmatch(".") do
+                        candidate = line .. character
+                        if line ~= "" and manager:MeasureStringX(UIFont.Small, candidate) > width then
+                            lines[#lines + 1] = line
+                            candidate = character
+                        end
+                        line = candidate
+                    end
+                end
+            end
+        end
+        lines[#lines + 1] = line
+    end
+end
+
+function ISRegionDetailsPanel:setRegion(region)
+    local regionId = region and region.id
+    local lines = {}
+    local width = self.width - DETAILS_PAD * 2 - self.vscroll:getWidth()
+    local function add(text)
+        appendWrapped(lines, text, width)
+    end
+    local function addProperty(label, value)
+        if type(value) == "boolean" then value = getText(value and "UI_Yes" or "UI_No") end
+        add(label .. ": " .. tostring(value))
+    end
+
+    add(region and (region.name or regionId) or T("DetailsTitle"))
+    self.titleLineCount = #lines
+    if region then
+        local pvpMode = "DetailsNeutral"
+        if region.pvpEnabled == false then
+            pvpMode = "PVPSafe"
+        elseif region.pvpEnabled then
+            pvpMode = region.forcedPvP == false and "ForcedPVPNo" or "ForcedPVPYes"
+        end
+        addProperty(T("LblPVPMode"), T(pvpMode))
+        if #region.categories > 0 then
+            addProperty(T("DetailsCategories"), table.concat(region.categories, ", "))
+        end
+
+        local properties = region.properties
+        local keys = {}
+        for key, value in pairs(properties) do
+            local kind = type(value)
+            if type(key) == "string" and key ~= "name" and key ~= "pvpEnabled" and key ~= "forcedPvP"
+                and (kind == "boolean" or kind == "number" or (kind == "string" and value:match("%S"))) then
+                keys[#keys + 1] = key
+            end
+        end
+        table.sort(keys)
+        for _, key in ipairs(keys) do
+            local label = propertyLabels[key]
+            if label then
+                label = T(label)
+            else
+                label = key:gsub("(%l)(%u)", "%1 %2"):gsub("_", " "):gsub("^%l", string.upper)
+            end
+            addProperty(label, properties[key])
+        end
+    else
+        add(T("DetailsSelectRegion"))
+    end
+
+    self.lines = lines
+    self:setScrollHeight(DETAILS_PAD * 2 + #lines * DETAILS_LINE_HEIGHT)
+    if self.regionId ~= regionId then self:setYScroll(0) end
+    self.regionId = regionId
+    self:updateScrollbars()
+end
+
+function ISRegionDetailsPanel:render()
+    local scrollY = -self:getYScroll()
+    for i, line in ipairs(self.lines) do
+        local y = DETAILS_PAD + (i - 1) * DETAILS_LINE_HEIGHT
+        if y + DETAILS_LINE_HEIGHT > scrollY and y < scrollY + self.height then
+            local title = i <= self.titleLineCount
+            self:drawText(line, DETAILS_PAD, y, 1, title and 0.85 or 1, title and 0.35 or 1, 1, UIFont.Small)
+        end
+    end
+    ISRegionMapFormPanel.render(self)
 end
 
 -- Selection states
@@ -229,12 +357,21 @@ function ISRegionMapPicker:createChildren()
     self.coordLabel:initialise()
     self:addChild(self.coordLabel)
 
-    self.regionList = ISScrollingListBox:new(pad, self.mapY, self.sidebarWidth, self.buttonY - self.mapY - pad)
+    local sidebarHeight = self.buttonY - self.mapY - pad * 2
+    local listHeight = math.floor(sidebarHeight * 0.6)
+    self.regionList = ISScrollingListBox:new(pad, self.mapY, self.sidebarWidth, listHeight)
     self.regionList:initialise()
     self.regionList:instantiate()
     self.regionList.drawBorder = true
     self.regionList:setOnMouseDownFunction(self, ISRegionMapPicker.onSelectRegion)
     self:addChild(self.regionList)
+
+    self.regionDetails = ISRegionDetailsPanel:new(pad, self.mapY + listHeight + pad, self.sidebarWidth,
+        sidebarHeight - listHeight)
+    self.regionDetails:initialise()
+    self.regionDetails:instantiate()
+    self.regionDetails:addScrollBars(false)
+    self:addChild(self.regionDetails)
 
     self.closeBtn = self:addAction(self.width - 130, 120, getText("UI_Region_Manager_Close"), self.close)
     if self.player:getAccessLevel() == "admin" then
@@ -268,7 +405,8 @@ function ISRegionMapPicker:populateList()
         if b and not zone.isAutoGenerated then
             regions[#regions+1] = {id=zone.id, name=zone.name, x1=b.minX, y1=b.minY, x2=b.maxX, y2=b.maxY,
                 z=zone.z or 0, enabled=zone.enabled ~= false, categories=zone.categories or {},
-                customProperties=zone.customProperties or {}}
+                customProperties=zone.customProperties or {}, properties=zone.properties or zone.customProperties or {},
+                pvpEnabled=zone.pvpEnabled, forcedPvP=zone.forcedPvP}
         end
     end
     table.sort(regions, function(a,b)
@@ -281,11 +419,14 @@ function ISRegionMapPicker:populateList()
         self.regionList:addItem(region.name or region.id, region)
         if region.id == self.selectedRegionId then self.regionList.selected = #self.regionList.items end
     end
+    local selected = self.regionList.items[self.regionList.selected]
+    self.regionDetails:setRegion(selected and selected.item)
     if self.editBtn then self.editBtn:setEnable(self.regionList.selected > 0) end
 end
 
 function ISRegionMapPicker:onSelectRegion(region)
     self.selectedRegionId = region.id
+    self.regionDetails:setRegion(region)
     self.mapWidget.mapAPI:centerOn((region.x1 + region.x2 + 1)/2, (region.y1 + region.y2 + 1)/2)
     if self.editBtn then self.editBtn:setEnable(true) end
 end
@@ -293,6 +434,7 @@ end
 function ISRegionMapPicker:setBrowserVisible(visible)
     self.browsing = visible
     self.regionList:setVisible(visible)
+    self.regionDetails:setVisible(visible)
     self.closeBtn:setVisible(visible)
     if self.newBtn then self.newBtn:setVisible(visible) end
     if self.editBtn then self.editBtn:setVisible(visible) end

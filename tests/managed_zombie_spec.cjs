@@ -300,5 +300,90 @@ module.exports = function (mod, run) {
         assert(unarmored.flags.Apocalipse_TSY_ToughnessType == 'exhausted')
         assert(RegionManager.ZombieModules.attachServerZombie(unarmored, quiet, 'QuietBody') == unarmoredPID)
         assert(unarmored.flags.Apocalipse_TSY_ToughnessHitCounter == 3)
+
+        -- A restored boss damages the exact barricade selected by the engine.
+        boss.behavior = { smashObstacles = true, smashDamage = 40, smashCooldownTicks = 50 }
+        boss.sounds = nil
+        local objects = {}
+        function square:getX() return 10 end
+        function square:getY() return 10 end
+        function square:getZ() return 0 end
+        function square:getObjects() return makeList(objects) end
+        function square:transmitRemoveItemFromSquare(obstacle)
+            table.remove(objects, obstacle:getObjectIndex() + 1)
+            obstacle.removed = true
+        end
+        instanceof = function(object, class)
+            return object and (object.class == class or (object.zombie and class == 'IsoZombie'))
+        end
+        local function makeObstacle(class, health)
+            local obstacle = { class = class, health = health }
+            function obstacle:getSquare() return square end
+            function obstacle:getObjectIndex()
+                for i, object in ipairs(objects) do if object == self then return i - 1 end end
+                return -1
+            end
+            function obstacle:getThumpableFor()
+                if not self:isDestroyed() then return self.barricade or self end
+            end
+            function obstacle:isDestroyed() return self.health <= 0 end
+            function obstacle:getNumPlanks() return self.health > 80 and 2 or 1 end
+            function obstacle:isMetal() return false end
+            function obstacle:getHealth() return self.health end
+            function obstacle:Damage(amount) self.health = math.max(0, self.health - amount) end
+            function obstacle:sendObjectChange(change) self.change = change end
+            return obstacle
+        end
+        IsoObjectChange = { STATE = 'STATE' }
+        local door = makeObstacle('IsoDoor', 100)
+        local window = makeObstacle('IsoWindow', 100)
+        local boards = makeObstacle('IsoBarricade', 120)
+        objects = {door, window, boards}
+        window.barricade, door.barricade = boards, boards
+
+        zombies = {reloaded}
+        function reloaded:getOwnerPlayer() return self.owner end
+        reloaded.owner = player
+        serverMessage('RequestManagedZombie', {zombieID = 7, managedModule = boss.id})
+        local restored = outgoing[#outgoing]
+        local simulation = makeZombie(7, 65537, 'BossA')
+        function simulation:getThumpTarget() return self.thump end
+        local function updateWithTarget(target)
+            simulation.thump = target
+            local count = #incoming
+            Events.OnZombieUpdate.fire(simulation)
+            if #incoming > count then return incoming[#incoming] end
+        end
+        server = false
+        zombies = {simulation}
+        Events.OnServerCommand.fire('Apocalipse_TSY', restored[1], restored[2])
+        assert(not updateWithTarget(nil))
+        local request = updateWithTarget(window)
+        assert(request[1] == 'SmashObstacle' and request[2].kind == 'barricade' and request[2].index == 2)
+        for i = 1, 49 do Events.OnTick.fire() end
+        assert(not updateWithTarget(door))
+        Events.OnTick.fire()
+        local throughDoor = updateWithTarget(door)
+        assert(throughDoor[2].index == request[2].index)
+        for i = 1, 50 do Events.OnTick.fire() end
+        local direct = updateWithTarget(boards)
+        assert(direct[2].index == request[2].index)
+
+        server = true
+        zombies = {reloaded}
+        reloaded.owner = nil
+        serverMessage(request[1], request[2])
+        assert(boards.health == 120)
+        reloaded.owner = player
+        serverMessage(request[1], request[2])
+        assert(boards.health == 80 and boards.change == 'STATE')
+        serverMessage(request[1], request[2])
+        assert(boards.health == 80)
+        now = now + 100
+        serverMessage(throughDoor[1], throughDoor[2])
+        assert(boards.health == 40)
+        now = now + 100
+        serverMessage(direct[1], direct[2])
+        assert(boards.removed and door.health == 100 and window.health == 100)
     `, 'managed zombie sync, chunk recreation, and theme cleanup');
 };

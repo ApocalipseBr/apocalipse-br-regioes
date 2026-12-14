@@ -241,6 +241,18 @@ function RegionManager.ClientTick.resetZoneState()
     log("Zone state reset – entry/exit events will re-fire on next tick")
 end
 
+RegionManager.ClientTick.registerModule({
+    name = "Population",
+    onZoneEntered = function(player, zoneId, zoneData)
+        local config = RegionManager.Config.Population
+        local props = zoneData.properties
+        if isClient() and config and config.Enabled ~= false and props and not props.noZombies
+            and type(props.zombiePopulationTarget) == "number" and props.zombiePopulationTarget > 0 then
+            sendClientCommand(player, "RegionManager", "PopulationRegionEntered", {id=zoneId})
+        end
+    end,
+})
+
 -- ============================================================================
 -- Event registration
 -- ============================================================================

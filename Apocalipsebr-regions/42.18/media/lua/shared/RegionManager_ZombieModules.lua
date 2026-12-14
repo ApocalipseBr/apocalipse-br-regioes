@@ -83,13 +83,14 @@ end
 ---     onDetect?        table          { name=string, range=number }
 ---     periodic?        table[]        { { names=string[], cooldownTicks=number, chance=number }, ... }
 ---     onHit?           table[]        { { names=string[], chance=number }, ... }
----   behavior     table|nil           Client-side behavior configuration:
+---   behavior     table|nil           Behavior configuration:
 ---     redirectToPlayer?      boolean  Pathfind to owning player
 ---     redirectCooldownTicks? number   Ticks between redirect attempts
 ---     detectionRange?        number   Max distance (tiles) for tracking
 ---     smashObstacles?        boolean  Damage/destroy windows and doors blocking the path
 ---     smashCooldownTicks?    number   Ticks between smash attempts (default 60)
----     smashDamage?           number   Damage per smash tick to barricades/doors (default 25)
+---     smashDamage?           number   Bonus damage per smash to barricades, windows or doors (default 25)
+---     smashBarricadeDamage?  number   Bonus damage per smash to barricades (defaults to smashDamage)
 function RegionManager.ZombieModules.register(moduleDef)
     if not moduleDef or not moduleDef.id then
         print("RegionManager.ZombieModules: ERROR - register() requires an 'id' field")
@@ -129,6 +130,54 @@ function RegionManager.ZombieModules.register(moduleDef)
 
     print("RegionManager.ZombieModules: Registered module '" .. moduleDef.id ..
           "' for outfits: " .. table.concat(moduleDef.outfitNames, ", "))
+end
+
+local function smashTargetKind(target)
+    if not target then return end
+    if instanceof(target, "IsoBarricade") then return "barricade" end
+    if instanceof(target, "IsoWindow") then return "window" end
+    if instanceof(target, "IsoDoor") then return "door" end
+    if instanceof(target, "IsoThumpable") and (target:isDoor() or target:isWindow()) then return "thumpable" end
+end
+
+function RegionManager.ZombieModules.resolveSmashTarget(zombie, target)
+    if not smashTargetKind(target) then return end
+    local obstacle = target:getThumpableFor(zombie)
+    if obstacle and obstacle ~= target then
+        -- A door or window can redirect the hit to either side's barricade.
+        obstacle = obstacle:getThumpableFor(zombie)
+    end
+    return obstacle, smashTargetKind(obstacle)
+end
+
+function RegionManager.ZombieModules.damageSmashTarget(obstacle, kind, behavior)
+    local barricadeDamage = kind == "barricade" and tonumber(behavior.smashBarricadeDamage)
+    local damage = math.floor(barricadeDamage or tonumber(behavior.smashDamage) or 25)
+    if damage <= 0 then return end
+
+    if kind == "barricade" then
+        local planks = obstacle:getNumPlanks()
+        local intactMetal = obstacle:isMetal() and obstacle:getHealth() > 2500
+        obstacle:Damage(damage)
+        -- Vanilla Damage() updates health. Thump() normally handles sprite sync and removal.
+        if obstacle:isDestroyed() then
+            local square = obstacle:getSquare()
+            if square then square:transmitRemoveItemFromSquare(obstacle) end
+        elseif isServer() and (planks ~= obstacle:getNumPlanks() or (intactMetal and obstacle:getHealth() <= 2500)) then
+            obstacle:sendObjectChange(IsoObjectChange.STATE)
+        end
+    elseif kind == "door" then
+        obstacle:setHealth(math.max(0, obstacle:getHealth() - damage))
+        if obstacle:getHealth() == 0 then
+            obstacle:destroy()
+        elseif isServer() then
+            obstacle:sync()
+        end
+    else
+        obstacle:Damage(damage)
+        if kind == "thumpable" and obstacle:getHealth() <= 0 then obstacle:destroy() end
+        if kind == "window" and isServer() and not obstacle:isDestroyed() then obstacle:sync() end
+    end
 end
 
 --- Look up a registered module by outfit name.
