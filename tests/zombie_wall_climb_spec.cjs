@@ -6,15 +6,16 @@ module.exports = (mod, run) => {
     const media = path.join(mod, '42.18', 'media');
     const load = name => fs.readFileSync(path.join(media, 'lua', name + '.lua'), 'utf8');
     const fixture = `
-        local clock, multiplayer = 1000, false
+        local clock, multiplayer, paused = 1000, false, false
         getTimestampMs = function() return clock end
         isClient = function() return multiplayer end
+        isGamePaused = function() return paused end
         local function event()
             local entry = {}
             entry.Add = function(fn) entry.run = fn end
             return entry
         end
-        Events = { OnTick = event(), OnServerCommand = event(), OnClientCommand = event(),
+        Events = { OnTick = event(), OnTickEvenPaused = event(), OnServerCommand = event(), OnClientCommand = event(),
             OnDisconnect = event(), OnGameStart = event() }
         IsoDirections = { N = 'N', W = 'W', S = 'S', E = 'E' }
         IsoFlagType = setmetatable({}, { __index = function(_, k) return k end })
@@ -70,11 +71,15 @@ module.exports = (mod, run) => {
                 isLocalPlayer = function(self) return self.localViewer end,
                 getVehicle = function(self) return self.vehicle end,
                 getVariableBoolean = function(self) return self.parkouring == true end,
-                getVariableString = function(self) return self.parkouring and 'KJLC_LedgeUp' or '' end,
+                getVariableString = function(self) return self.otherAction or (self.parkouring and 'KJLC_LedgeUp' or '') end,
                 getVariableFloat = function(_, _, default) return default end,
+                getActionStateName = function(self) return self.state or 'actions' end,
+                isKnockedDown = function(self) return self.knocked end, isRagdoll = function() return false end,
+                isClimbing = function(self) return self.climbing end,
+                setbClimbing = function(self, value) self.climbing = value end,
                 setForceX = function(self, x) self.x = x end, setForceY = function(self, y) self.y = y end,
                 setZ = function(self, z) self.z = z end, setLastZ = function() end,
-                setbFalling = function() end, setFallTime = function() end,
+                setbFalling = function() end, setFallTime = function() end, setLastFallSpeed = function() end,
                 setCurrentSquareFromPosition = function(self) self.squareUpdated = true end,
                 setMovingSquareNow = function(self) self.movingSquareUpdated = true end }
         end
@@ -433,7 +438,62 @@ module.exports = (mod, run) => {
         assert(observer.z == 1 and math.floor(observer.x) == 11 and observer.movingSquareUpdated)
         assert(#packets == 0 and not climb.update(observer), 'the observer sends no commands and releases playback')
         assert(logs[#logs]:find('landed', 1, true))
+        observer.z, observer.action = 0, 'walktoward-network'
+        local moves = observer.moves
+        Events.OnTick.run()
+        assert(observer.z == 0 and observer.moves == moves and #packets == 0,
+            'Regions leaves post-climb descent to the game')
+        assert(logs[#logs]:find('Z 1.00 -> 0.00, state walktoward-network', 1, true))
     `, 'zombie observer blends the existing confirmed End into the rooftop position');
+
+    run(fixture + `
+        multiplayer = true
+        local climb = clientCode()
+        local attempt = {x=10,y=20,z=0,dx=1,dy=0,zombie=101,id=45,route=41,token=2,player=1}
+        local function nearRoof()
+            local observer = zombie(101, false)
+            sendEvent('Start', attempt)
+            assert(climb.update(observer))
+            observer.vars[Wall.progress] = '95'
+            Events.OnTick.run()
+            assert(observer.z >= 0.95 and observer.z < 1)
+            attempt.id = attempt.id + 1
+            return observer
+        end
+
+        local observer = nearRoof()
+        sendEvent('End', {zombie=101,id=45,landed=false})
+        assert(observer.z >= 0.95 and observer.vars[Wall.active], 'an unclassified late End does not roll back the ascent')
+        observer.action = 'face-target'
+        observer.vars[Wall.progress] = '100'
+        assert(climb.update(observer))
+        Events.OnTick.run()
+        clock = clock + Wall.observerSettleMs
+        assert(climb.update(observer))
+        Events.OnTick.run()
+        assert(observer.z == 1 and math.floor(observer.x) == 11 and not observer.vars[Wall.active])
+        assert(logs[#logs]:find('via climb path', 1, true) and #packets == 0)
+
+        observer = nearRoof()
+        sendEvent('End', {zombie=101,id=46,landed=false,reason='owner aborted climb'})
+        assert(observer.z == 0 and not observer.vars[Wall.active], 'an explicit abort still wins near the roof')
+
+        observer = nearRoof()
+        top.blocked = true
+        observer.vars[Wall.progress] = '100'
+        Events.OnTick.run()
+        assert(observer.z == 0 and not observer.vars[Wall.active], 'a blocked roof prevents a predicted landing')
+
+        top.blocked = false
+        observer = nearRoof()
+        observer.vars[Wall.progress] = '100'
+        Events.OnTick.run()
+        clock = clock + Wall.observerSettleMs
+        Events.OnTick.run()
+        assert(observer.z == 1 and not observer.vars[Wall.active], 'the authored landing can finish before End arrives')
+        sendEvent('End', {zombie=101,id=48,landed=false})
+        assert(observer.z == 1 and #packets == 0, 'a late End leaves the completed position to vanilla')
+    `, 'zombie observer finishes the roof path with or without a late unclassified End');
 
     run(fixture + `
         multiplayer = true
@@ -469,23 +529,37 @@ module.exports = (mod, run) => {
         Events.OnTick.run()
         assert(checked == 1 and runner.z == 0 and simulator.z == 0)
         clock = clock + 1000
+        paused = true
+        Events.OnTickEvenPaused.run()
+        assert(not runner.climbing, 'paused frames never set the climb flag')
+        paused = false
+        Events.OnTickEvenPaused.run()
+        assert(runner.climbing and not simulator.climbing, 'physics holds only the remote climber')
         Events.OnTick.run()
-        assert(runner.z > 0 and runner.z < 1 and runner.x < 11 and runner.squareUpdated)
+        assert(runner.z > 0 and runner.z < 1 and runner.x < 11 and runner.squareUpdated and not runner.climbing)
         local firstHeight = runner.z
         runner.parkouring, runner.z = false, 0
         clock = clock + 300
         Events.OnTick.run()
         assert(runner.z > firstHeight, 'a cue gap and a native pose reset do not rewind ascent')
+        clock = clock + 500
+        Events.OnTickEvenPaused.run()
+        assert(runner.climbing, 'an airborne cue gap longer than the ground grace still holds physics')
+        Events.OnTick.run()
+        assert(not runner.climbing)
         runner.parkouring = true
-        clock = clock + 700
+        clock = clock + 200
         Events.OnTick.run()
         assert(checked == 1, 'the returning cue does not start a second prediction')
         assert(runner.z > 0.25 and runner.z < 1, 'the observer reconstructs a continuous fractional Z')
         local beforeLanding = runner.z
         sendEvent('Route', {x=10,y=20,z=0,dx=1,dy=0,player=1,id=55})
         clock = clock + 80
+        Events.OnTickEvenPaused.run()
+        assert(runner.climbing, 'the landing blend also holds physics')
         Events.OnTick.run()
-        assert(runner.z > beforeLanding and runner.z < 1, 'server confirmation blends the last part of the climb')
+        assert(runner.z > beforeLanding and runner.z < 1 and not runner.climbing,
+            'server confirmation blends the last part of the climb and releases the physics flag')
         clock = clock + 81
         Events.OnTick.run()
         assert(runner.z == 1 and math.floor(runner.x) == 11 and runner.movingSquareUpdated)
@@ -526,7 +600,9 @@ module.exports = (mod, run) => {
         Events.OnTick.run()
         assert(runner.z > 0 and runner.z < 1)
         runner.parkouring = nil
-        clock = clock + 751
+        clock = clock + 3000
+        Events.OnTickEvenPaused.run()
+        assert(not runner.climbing, 'an expired prediction does not suppress falling')
         Events.OnTick.run()
         assert(runner.z == 0 and #packets == 0, 'an aborted remote action releases its predicted height')
     `, 'observer releases a predicted climb when the native action ends');
@@ -590,8 +666,9 @@ module.exports = (mod, run) => {
         request('Start', simulator, {zombie=100, player=1, route=route.id, token=1, offset=0})
         request('Start', viewer, {zombie=101, player=1, route=route.id, token=2, offset=-1})
         assert(#packets == 9 and packets[7].args.y == 19 and packets[7].args.offset == -1)
-        request('End', simulator, {zombie=100, id=packets[4].args.id})
-        assert(#packets == 12 and packets[10].args.key == '10:20:0:1:0')
+        request('End', simulator, {zombie=100, id=packets[4].args.id, reason='owner aborted climb'})
+        assert(#packets == 12 and packets[10].args.key == '10:20:0:1:0'
+            and packets[10].args.reason == 'owner aborted climb')
         actors[102].y = 19.5
         request('Start', simulator, {zombie=102, player=1, route=route.id, token=3, offset=-1})
         assert(#packets == 13 and packets[13].command == 'Busy', 'ending center leaves side reserved')

@@ -75,7 +75,8 @@ local function onCommand(module, command, player, args)
     if command == "End" then
         if attempt and attempt.owner == player and attempt.id == args.id then
             local landed = args.landed == true and attempt.actor:getOwnerPlayer() == player
-            endAttempt(attempt, nil, landed)
+            local reason = not landed and args.reason == "owner aborted climb" and args.reason or nil
+            endAttempt(attempt, reason, landed)
         end
         return
     end

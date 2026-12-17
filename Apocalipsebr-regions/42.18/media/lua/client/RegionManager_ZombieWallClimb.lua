@@ -5,6 +5,7 @@ local routes, remote, seen, occupied = {}, {}, {}, {}
 local sessions = setmetatable({}, { __mode = "k" })
 local pursuits = setmetatable({}, { __mode = "k" })
 local pendingPursuit = setmetatable({}, { __mode = "k" })
+local landedZombies = setmetatable({}, { __mode = "k" })
 local reservations = setmetatable({}, { __mode = "v" })
 local nextToken = 0
 local hookedAction
@@ -80,6 +81,10 @@ local function stop(zombie, session, resume, outcome)
         restoreReveal(zombie, session)
         zombie:clearVariable(Wall.active)
         zombie:clearVariable(Wall.progress)
+        if outcome == "landed" and isClient() then
+            landedZombies[zombie] = { id = session.onlineID, roofZ = session.edge.z + 1,
+                z = zombie:getZ(), observer = session.observer == true, expires = getTimestampMs() + 20000 }
+        end
         if session.observer then
             local endZ = session.settle and session.settle.beforeZ or zombie:getZ()
             if not zombie:isLocal() and session.last and outcome ~= "landed"
@@ -90,9 +95,10 @@ local function stop(zombie, session, resume, outcome)
                 zombie:setCurrentSquareFromPosition()
                 zombie:setMovingSquareNow()
             end
-            Wall.log(string.format("Observer ended zombie %d climb at %s (%s, progress %.0f%%, Z %.2f, %d native Z corrections)",
+            Wall.log(string.format("Observer ended zombie %d climb at %s (%s, progress %.0f%%, Z %.2f -> %.2f, %d native Z corrections)",
                 session.onlineID, session.key, outcome or "interrupted", session.frame or 0,
-                endZ, session.overwrites or 0))
+                endZ, zombie:getZ(), session.overwrites or 0)
+                .. (session.settle and " via " .. session.settle.source or ""))
         else
             local action = outcome == "landed" and "landed" or "aborted"
             Wall.log("Zombie " .. session.onlineID .. " " .. action .. " at ledge " .. session.key
@@ -103,7 +109,7 @@ local function stop(zombie, session, resume, outcome)
                 local owner = zombie:getOwnerPlayer()
                 if owner then
                     sendClientCommand(owner, Wall.module, "End", { zombie = session.onlineID, id = session.id,
-                        landed = outcome == "landed" })
+                        landed = outcome == "landed", reason = outcome ~= "landed" and "owner aborted climb" or nil })
                 end
             end
         end
@@ -125,6 +131,7 @@ end
 
 function Climb.forget(zombie)
     if sessions[zombie] then stop(zombie, sessions[zombie], false, "zombie removed or reset") end
+    landedZombies[zombie] = nil
     pursuits[zombie] = nil
     pendingPursuit[zombie] = nil
 end
@@ -215,9 +222,9 @@ local function climbProgress(session, marker, now)
     return math.max(session.frame or 0, math.min(progress, 100))
 end
 
-local function settleObserver(zombie, session, now)
+local function settleObserver(zombie, session, now, source)
     if session.settle then return end
-    session.settle = { started = now, beforeZ = zombie:getZ(), from = session.last or
+    session.settle = { started = now, source = source, beforeZ = zombie:getZ(), from = session.last or
         { x = zombie:getX(), y = zombie:getY(), z = zombie:getZ() } }
     zombie:clearVariable(Wall.active)
 end
@@ -228,13 +235,15 @@ local function updateObserver(zombie, session, now)
         session.overwrites = (session.overwrites or 0) + 1
     end
     if zombie:getZ() >= edge.z + 1 and Wall.atTop(zombie, edge) then
-        settleObserver(zombie, session, now)
+        return false, "landed"
     end
     if session.settle then
         if not Wall.geometry(edge) then return false, "observer landing geometry unavailable" end
         local progress = math.min((now - session.settle.started) / Wall.observerSettleMs, 1)
-        local x, y, z = positionAt(session, 1)
-        place(zombie, Wall.blendPosition(session.settle.from, x, y, z, progress))
+        local topX, topY, topZ = positionAt(session, 1)
+        local x, y, z = Wall.blendPosition(session.settle.from, topX, topY, topZ, progress)
+        place(zombie, x, y, z)
+        session.last = { x = x, y = y, z = z }
         zombie:setMovingSquareNow()
         return progress < 1, "landed"
     end
@@ -245,6 +254,11 @@ local function updateObserver(zombie, session, now)
     local elapsed = (now - session.started) * Wall.clipSpeed / (session.path.dur * 10)
     session.frame = math.min(100, math.max(session.frame or 0, marker, elapsed))
     local x, y, z = positionAt(session, session.frame / 100)
+    if z >= edge.z + 1 and Wall.atTopPosition(x, y, z, edge) then
+        if not Wall.geometry(edge) then return false, "observer landing geometry unavailable" end
+        settleObserver(zombie, session, now, "climb path")
+        return true
+    end
     if edge.dx ~= 0 then
         x = session.wallX - edge.dx * math.max(edge.dx * (session.wallX - x), 0.02)
     else
@@ -406,7 +420,9 @@ function Climb.update(zombie)
         end
     end
     local soundTurn = action == "turnalerted" and session and session.started and session.airborne
-    if not Wall.upright(zombie) or (not playable[action] and not soundTurn) then
+    local settlingObserver = session and session.observer and (session.settle or session.finishPending)
+        and (action == "face-target" or action == "attack-network")
+    if not Wall.upright(zombie) or (not playable[action] and not soundTurn and not settlingObserver) then
         if session then stop(zombie, session, false, "zombie interrupted in " .. action) end
         return false
     end
@@ -591,9 +607,15 @@ local function onCommand(module, command, args)
         for zombie, session in pairs(sessions) do
             if session.onlineID == args.zombie and session.id == args.id then
                 session.id = nil
-                if session.observer and args.landed == true and not zombie:isLocal() and Wall.upright(zombie)
-                    and Wall.near(zombie, session.edge.x + 0.5, session.edge.y + 0.5, 3) then
-                    settleObserver(zombie, session, now)
+                if session.observer and not zombie:isLocal() and Wall.upright(zombie)
+                    and Wall.near(zombie, session.edge.x + 0.5, session.edge.y + 0.5, 3)
+                    and (args.landed == true or not args.reason and session.last
+                        and session.last.z >= session.edge.z + 0.95) then
+                    if args.landed == true then
+                        settleObserver(zombie, session, now, "confirmed End")
+                    else
+                        session.finishPending = true
+                    end
                 else
                     stop(zombie, session, true, args.reason or "server ended attempt")
                 end
@@ -625,7 +647,8 @@ local function onCommand(module, command, args)
                         .. " (" .. reason .. ", progress 0%)")
                     local simulator = zombie:getOwnerPlayer()
                     if simulator then
-                        sendClientCommand(simulator, Wall.module, "End", { zombie = args.zombie, id = args.id })
+                        sendClientCommand(simulator, Wall.module, "End", { zombie = args.zombie, id = args.id,
+                            reason = "owner aborted climb" })
                     end
                     stop(zombie, session, true)
                 else
@@ -642,9 +665,28 @@ end
 Events.OnServerCommand.Add(onCommand)
 Events.OnGameStart.Add(hookParkour)
 hookParkour()
+Events.OnTickEvenPaused.Add(function()
+    RemoteParkour.beforePhysics(getTimestampMs())
+end)
 Events.OnTick.Add(function()
     local now = getTimestampMs()
     RemoteParkour.update(now)
+    for zombie, landing in pairs(landedZombies) do
+        if now >= landing.expires or zombie:getOnlineID() ~= landing.id or zombie:isDead() then
+            landedZombies[zombie] = nil
+        else
+            local z = zombie:getZ()
+            if z < landing.roofZ - 0.05 then
+                local target = zombie:getTarget()
+                Wall.log(string.format("Zombie %d left roof after %s climb (Z %.2f -> %.2f, state %s, local owner %s, target Z %s)",
+                    landing.id, landing.observer and "observed" or "owned", landing.z, z, zombie:getActionStateName(),
+                    tostring(zombie:isLocal()), target and string.format("%.2f", target:getZ()) or "none"))
+                landedZombies[zombie] = nil
+            else
+                landing.z = z
+            end
+        end
+    end
     for zombie, session in pairs(sessions) do
         if now - (session.updated or session.started) >= 1600 then
             stop(zombie, session, false, "zombie stopped updating")
@@ -677,6 +719,7 @@ if Events.OnDisconnect then
         routes, remote, seen, occupied = {}, {}, {}, {}
         pursuits = setmetatable({}, { __mode = "k" })
         pendingPursuit = setmetatable({}, { __mode = "k" })
+        landedZombies = setmetatable({}, { __mode = "k" })
         RemoteParkour.reset()
     end)
 end

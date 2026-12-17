@@ -1,6 +1,7 @@
 local Wall = require "RegionManager_WallClimbShared"
 local Remote = {}
 local actions, landings = {}, {}
+local physicsHolds = {}
 local nextScan = 0
 local cueGraceMs = 750
 
@@ -17,6 +18,7 @@ local function setFloorPosition(player, z)
     player:setLastZ(z)
     player:setbFalling(false)
     player:setFallTime(0)
+    player:setLastFallSpeed(0)
     player:setCurrentSquareFromPosition()
     player:setMovingSquareNow()
 end
@@ -69,8 +71,59 @@ local function releasePrediction(action)
 end
 
 local function logEnd(id, action, reason, z)
-    Wall.log(string.format("Remote player %d climb at %s: %s (progress %.0f%%, Z %.2f, %d native Z corrections)",
-        id, Wall.edgeKey(action.edge), reason, (action.progress or 0) * 100, z, action.overwrites or 0))
+    Wall.log(string.format("Remote player %d climb at %s: %s (progress %.0f%%, Z %.2f, %d native Z corrections, state %s, %d physics holds)",
+        id, Wall.edgeKey(action.edge), reason, (action.progress or 0) * 100, z, action.overwrites or 0,
+        action.player and action.player:getActionStateName() or "unknown", action.holds or 0))
+end
+
+local function interruption(action, cue, now)
+    local player, edge = action.player, action.edge
+    if player:getZ() >= edge.z + 1 then return "native movement reached the roof" end
+    if player:isKnockedDown() or player:isRagdoll() then return "player was knocked down" end
+    if cue ~= "" and cue ~= "KJLC_LedgeUp" then return "another action took over" end
+    if now - action.started > action.duration + 500 then return "prediction timed out" end
+    -- Once airborne, an empty cue can also be an observer-side transition.
+    if not action.airborne and now - action.lastCue > cueGraceMs then return "animation cue did not return" end
+    if not Wall.near(player, edge.x + 0.5, edge.y + 0.5, 4) then return "player left the ledge" end
+end
+
+function Remote.releasePhysics()
+    for player in pairs(physicsHolds) do
+        player:setbClimbing(false)
+        physicsHolds[player] = nil
+    end
+end
+
+local function holdPhysics(player)
+    if player:isClimbing() then return end
+    -- Vanilla skips gravity while climbing. Restore this flag before rendering.
+    player:setbClimbing(true)
+    physicsHolds[player] = true
+end
+
+function Remote.beforePhysics(now)
+    Remote.releasePhysics()
+    if isGamePaused() or not isClient() or not KJLC then return end
+    for id, action in pairs(actions) do
+        local player = action.player
+        if not action.finished and getPlayerByOnlineID(id) == player and remotePlayer(player) then
+            local cue = player:getVariableString("PerformingAction") or ""
+            if cue == "KJLC_LedgeUp" then action.lastCue = now end
+            if not interruption(action, cue, now) then
+                holdPhysics(player)
+                action.holds = (action.holds or 0) + 1
+            end
+        end
+    end
+    for id, landing in pairs(landings) do
+        local player, edge = landing.player, landing.edge
+        if now < landing.expires and not landing.corrected and getPlayerByOnlineID(id) == player
+            and remotePlayer(player) and not player:isKnockedDown() and not player:isRagdoll()
+            and player:getZ() < edge.z + 1 and Wall.near(player, edge.x + edge.dx + 0.5, edge.y + edge.dy + 0.5, 2)
+            and Wall.geometry(edge) then
+            holdPhysics(player)
+        end
+    end
 end
 
 function Remote.confirm(edge, now)
@@ -93,12 +146,14 @@ function Remote.confirm(edge, now)
 end
 
 function Remote.update(now)
+    Remote.releasePhysics()
     if not isClient() or not KJLC then return end
     for id, landing in pairs(landings) do
         local player, edge = landing.player, landing.edge
         local x, y = edge.x + edge.dx + 0.5, edge.y + edge.dy + 0.5
         local z = player:getZ()
         if now >= landing.expires or getPlayerByOnlineID(id) ~= player or not remotePlayer(player)
+            or player:isKnockedDown() or player:isRagdoll()
             or not Wall.near(player, x, y, 2) or z < edge.z - 0.1 or z > edge.z + 1.1 then
             landings[id] = nil
         elseif not landing.corrected and z >= edge.z + 1 then
@@ -127,24 +182,14 @@ function Remote.update(now)
             if action.finished then
                 if cueExpired then actions[id] = nil end
             else
-                local reason
-                if player:getZ() >= action.edge.z + 1 then
-                    reason = "native movement reached the roof"
-                elseif cue ~= "" and cue ~= "KJLC_LedgeUp" then
-                    reason = "another action took over"
-                elseif cueExpired then
-                    reason = "animation cue did not return"
-                elseif now - action.started > action.duration + 500 then
-                    reason = "prediction timed out"
-                elseif not Wall.near(player, action.edge.x + 0.5, action.edge.y + 0.5, 4) then
-                    reason = "player left the ledge"
-                end
+                local reason = interruption(action, cue, now)
                 if reason then
                     logEnd(id, action, reason, player:getZ())
                     releasePrediction(action)
                     action.finished = true
                 else
                     advance(action, now)
+                    action.airborne = action.airborne or action.lastZ > action.edge.z + 0.01
                 end
             end
         end
@@ -166,6 +211,7 @@ function Remote.update(now)
 end
 
 function Remote.reset()
+    Remote.releasePhysics()
     actions, landings, nextScan = {}, {}, 0
 end
 

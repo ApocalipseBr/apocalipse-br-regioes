@@ -5,6 +5,7 @@ module.exports = function(mod, run) {
     const root = path.join(mod, '42.18/media/lua');
     const config = fs.readFileSync(path.join(root, 'shared/RegionManager_Config.lua'), 'utf8');
     const source = fs.readFileSync(path.join(root, 'server/RegionManager_Population.lua'), 'utf8');
+    const observerSource = fs.readFileSync(path.join(root, 'server/RegionManager_PopulationObserver.lua'), 'utf8');
     const populationClient = fs.readFileSync(path.join(root, 'client/RegionManager_PopulationClient.lua'), 'utf8');
     const client = fs.readFileSync(path.join(root, 'client/RegionManager_ClientTick.lua'), 'utf8');
     const fixture = `
@@ -17,10 +18,12 @@ module.exports = function(mod, run) {
         local logs={}
         RegionManager.Log=function(_,message) logs[#logs+1]=message end
         local C=RegionManager.Config.Population
+        C.Observer.Enabled=false
         C.FirstSpawnDelayMs=20; C.RetryMs=20; C.IntervalSeconds=1; C.SpawnSpacingMs=0
         local clock, loaded, missing, water, wall, safehouse, occupied = 0,true,false,false,false,false,false
         local clockStep=10
-        local workMs, squareCost, objectCost, chunkCost = 0, 0.0625, 0.25, 0.125
+        local workMs, squareCost, objectCost, chunkCost, removalCost = 0, 0.0625, 0.25, 0.125, 0
+        local measurePrune = false
         local chunkAvailable
         local stairs, nofloor, vehicle, collision = false,false,false,false
         local door, window, fence = false,false,false
@@ -148,12 +151,14 @@ module.exports = function(mod, run) {
             end
             return object
         end
-        local removed, notices = {}, {}
+        local removed, removalOffsets, notices = {}, {}, {}
         VirtualZombieManager={instance={removeZombieFromWorld=function(_,object)
             for i,live in ipairs(zombies) do
                 if live==object then
                     table.remove(zombies,i)
                     removed[#removed+1]=clock
+                    removalOffsets[#removed]=workMs
+                    workMs=workMs+removalCost
                     return true
                 end
             end
@@ -175,9 +180,12 @@ module.exports = function(mod, run) {
         RegionManager.Server={registeredZones={test=zone('test',{
             zombiePopulationTarget=2,zombiePopulationMaxDensity=2,zombiePopulationBudget=4,zombieRespawn=true
         })}}
-        local tick,deathHandler,entryHandler
+        local tick,deathHandler,entryHandler,createHandler
         Events={OnTick={Add=function(fn) tick=fn end},OnZombieDead={Add=function(fn) deathHandler=fn end},
+            OnZombieCreate={Add=function(fn) createHandler=fn end},
             OnClientCommand={Add=function(fn) entryHandler=fn end}}
+        local function loadObserver() ${observerSource} end
+        loadObserver()
         local function loadModule() ${source} end
         loadModule()
         local function enter(p,id) entryHandler('RegionManager','PopulationRegionEntered',p,{id=id}) end
@@ -205,10 +213,12 @@ module.exports = function(mod, run) {
                 clock=clock+clockStep
                 if autoEntries then syncEntries() end
                 tick()
-                assert(probes<=math.max(C.ChunkProbesPerStep+1,math.ceil(C.CensusBudgetMs/chunkCost)),'unbounded chunk work')
                 assert(zombieReads<=math.ceil(C.CensusBudgetMs/objectCost),'unbounded census')
-                assert(playerReads<=C.PlayersPerStep,'unbounded player scan')
-                assert(reads<=math.max(math.ceil(C.CensusBudgetMs/squareCost),C.MembersPerStep,C.PathNodesPerStep+C.PathProbesPerStep,C.PathNodesPerStep*2)+2,'unbounded square work')
+                if not measurePrune then
+                    assert(probes<=math.max(C.ChunkProbesPerStep+1,math.ceil(C.CensusBudgetMs/chunkCost)),'unbounded chunk work')
+                    assert(playerReads<=C.PlayersPerStep,'unbounded player scan')
+                    assert(reads<=math.max(math.ceil(C.CensusBudgetMs/squareCost),C.MembersPerStep,C.PathNodesPerStep+C.PathProbesPerStep,C.PathNodesPerStep*2)+2,'unbounded square work')
+                end
                 assert(pathChecks<=2*math.max(C.PathProbesPerStep,C.PathNodesPerStep),'unbounded edge work')
             end
         end
@@ -252,6 +262,40 @@ module.exports = function(mod, run) {
     `, 'population entry callback, server validation, deduplication and player distance');
 
     run(fixture + `
+        measurePrune=true
+        C.ChunkProbesPerStep=1
+        objectCost=5
+        local region=RegionManager.Server.registeredZones.test
+        region.bounds.maxX=127
+        region.bounds.maxY=127
+        region.properties.zombiePopulationTarget=1
+        region.properties.zombiePopulationBudget=0
+        local resident=zombie(26,1,0)
+        zombies={resident}
+        local population=RegionManager.Population
+        for i=1,250 do
+            ticks(1)
+            if population.GetStatus('test').observed==1 then break end
+        end
+        local status=population.GetStatus('test')
+        assert(status.observed==1 and status.censusTiles>0 and status.loadedTarget==nil,
+            'the first chunks must be counted before coverage discovery finishes')
+        local extra=zombie(30,1,0)
+        zombies[2]=extra
+        for i=1,40 do
+            ticks(1)
+            if zombieReads>0 then
+                assert(#removed==1,'the newly scanned excess must be removed on the census turn')
+                break
+            end
+        end
+        status=population.GetStatus('test')
+        assert(status.loadedTarget==nil and status.despawned==1 and status.observed==1
+            and #zombies==1 and zombies[1]==resident and notices[1].id==extra.id and removed[1]==clock,
+            'the census turn that finds an excess zombie should despawn it first')
+    `, 'population starts before coverage completes and despawns new excess on discovery');
+
+    run(fixture + `
         local z=zombie(1,1,0)
         zombies={z,z,zombie(2,1,0),zombie(3,1,0)}
         RegionManager.Server.registeredZones.test.properties.zombiePopulationBudget=0
@@ -291,12 +335,70 @@ module.exports = function(mod, run) {
         local status=RegionManager.Population.GetStatus('test')
         assert(status.observed==3 and status.despawned==3 and status.issued==0 and spawned==0)
         assert(#zombies==3 and zombies[1]==near and zombies[2]==engaged and zombies[3]==reanimated)
-        assert(#removed==3 and #notices==3 and removed[2]-removed[1]>=C.PruneSpacingMs
-            and removed[3]-removed[2]>=C.PruneSpacingMs)
+        assert(#removed==3 and #notices==3 and removed[1]==removed[3])
         assert(notices[1].id>=excessA.id and notices[1].id<=excessC.id)
         ticks(200)
         assert(#removed==3,'pruning must stop at the loaded target')
-    `, 'population gradually despawns excess without touching nearby or protected zombies');
+    `, 'population despawns excess in one slice without touching nearby or protected zombies');
+
+    run(fixture + `
+        measurePrune=true
+        removalCost=3
+        local props=RegionManager.Server.registeredZones.test.properties
+        props.zombiePopulationTarget=2
+        props.zombiePopulationBudget=0
+        for i=1,200 do zombies[i]=zombie(30,1,0) end
+        players[2]=player(2,30,1,0)
+        ticks(300)
+        assert(RegionManager.Population.GetStatus('test').observed==200 and #removed==0)
+        players[2].x=1
+        ticks(1)
+        assert(C.PruneBudgetMs==10 and #removed==4,'first slice should fill the 10 ms window')
+        local firstTick=removed[1]
+        assert(removed[4]==firstTick and removalOffsets[4]-removalOffsets[1]<10)
+        ticks(1)
+        assert(#removed==8 and removed[5]==firstTick+clockStep,'cleanup must resume on the next tick')
+        ticks(100)
+        assert(#removed==198 and #notices==198 and #zombies==2,'100x population must reach the target exactly')
+        local first=1
+        for i=2,#removed do
+            if removed[i]~=removed[first] then first=i end
+            assert(i-first<4 and removalOffsets[i]-removalOffsets[first]<10,'too many removals in a tick')
+        end
+    `, 'population uses 10 ms tick slices to clear a 100x overpopulation');
+
+    run(fixture + `
+        measurePrune=true
+        squareCost=2
+        RegionManager.Server.registeredZones.test.properties.zombiePopulationBudget=0
+        for i=1,200 do zombies[i]=zombie(30,1,0) end
+        for i=1,1500 do
+            ticks(1)
+            local status=RegionManager.Population.GetStatus('test')
+            if #removed==198 or status.ready then break end
+        end
+        local status=RegionManager.Population.GetStatus('test')
+        assert(not status.ready and #removed==198 and #zombies==2 and status.observed==2,
+            'despawn must clear a crowded tile during the initial census without skipping entries')
+    `, 'population despawns while the initial census is still scanning');
+
+    run(fixture + `
+        measurePrune=true
+        removalCost=10
+        local zones=RegionManager.Server.registeredZones
+        zones.test.properties.zombiePopulationBudget=0
+        zones.overlap=zone('overlap',zones.test.properties)
+        players[2]=player(2,30,1,0)
+        for i=1,3 do zombies[i]=zombie(30,1,0) end
+        ticks(300)
+        local population=RegionManager.Population
+        assert(population.GetStatus('test').observed==3 and population.GetStatus('overlap').observed==3)
+        assert(population.GetStatus('test').ready and population.GetStatus('overlap').ready and #removed==0)
+        players[2].x=1
+        ticks(20)
+        assert(#removed==1 and population.GetStatus('test').observed==2
+            and population.GetStatus('overlap').observed==2,'overlapping counts must reflect a despawn before the next one')
+    `, 'population updates overlapping memberships across the despawn deadline');
 
     run(fixture + `
         local surviving,removedOnServer=zombie(28,1,0),zombie(29,1,0)
@@ -365,6 +467,43 @@ module.exports = function(mod, run) {
         C.Enabled=false; ticks(1)
         assert(RegionManager.Population.GetStatus('test')==nil,'disable must release runtime ledgers')
     `, 'population throttles maintenance and clears ledgers on unload or disable');
+
+    run(fixture + `
+        measurePrune=true
+        local region=RegionManager.Server.registeredZones.test
+        region.bounds.maxX=63
+        region.properties.zombiePopulationTarget=8
+        region.properties.zombiePopulationBudget=0
+        chunkAvailable=function(x,y)
+            return x>=0 and x<(players[1].x>=32 and 64 or 56) and y>=0 and y<32
+        end
+        worldSquares={['1:1:0']={},['32:1:0']={},['62:1:0']={}}
+        for i=1,7 do zombies[i]=zombie(1,1,0) end
+        local population=RegionManager.Population
+        for i=1,300 do
+            ticks(1)
+            if population.GetStatus('test').ready then break end
+        end
+        local status=population.GetStatus('test')
+        assert(status.ready and status.observed==7 and status.loadedTarget==7)
+        local started=status.scanStarted
+
+        -- Hold the old rolling cursor in a busy square while movement streams a new column.
+        objectCost=5
+        for i=1,225 do
+            local object=zombie(1,1,0)
+            object.zombie=false
+            zombies[#zombies+1]=object
+        end
+        players[1].x=32
+        for i=1,50 do zombies[#zombies+1]=zombie(62,1,0) end
+        ticks(320)
+        status=population.GetStatus('test')
+        assert(status.scanStarted==started and status.ready and status.loadedTarget==8
+            and status.observed==8 and status.despawned==49,
+            'movement must clear the newly loaded horde during the old census: target='..status.loadedTarget
+                ..', observed='..status.observed..', despawned='..status.despawned)
+    `, 'population scans newly streamed chunks alongside the regular census');
 
     run(fixture + `
         C.DeathMembershipsPerTick=0; C.MembersPerStep=0
@@ -812,5 +951,105 @@ module.exports = function(mod, run) {
         ticks(700)
         assert(spawned==0,'route must be rechecked after geometry changes')
     `, 'population revalidates live path geometry before spawning');
-    console.log('Population coverage, proportional target, placement, work budgets and persistence checks passed.');
+    run(fixture + `
+        local O=C.Observer
+        local observer=RegionManager.PopulationObserver
+        O.Enabled=true
+        O.AdmissionsPerTick=1
+        O.VisitsPerTick=1
+        O.ReconcilePerTick=1
+        O.ComparisonPerTick=2
+        O.ComparisonIntervalMs=0
+        O.MaxPending=2
+        local readsThisTick=0
+        cell.getZombieList=function()
+            readsThisTick=0
+            return {size=function() return #zombies end,get=function(_,index)
+                readsThisTick=readsThisTick+1
+                assert(readsThisTick==1,'unbounded engine list reconciliation')
+                return zombies[index+1]
+            end}
+        end
+        local region=RegionManager.Server.registeredZones.test
+        region.bounds={minX=2,minY=1,maxX=16,maxY=1}
+        region.properties.zombiePopulationTarget=100
+        region.properties.zombiePopulationBudget=0
+        players[1].x=3
+        local outside,inside,edge=zombie(1,1,0),zombie(15,1,0),zombie(16,1,0)
+        local expiry=inside.id
+        inside.id=-1
+        createHandler(inside); createHandler(inside); createHandler(edge); createHandler(outside)
+        local info=observer.GetStatus()
+        assert(info.pending==2 and info.droppedDiscoveries==1 and info.tracked==0,
+            'create events should only enqueue distinct objects within the pending limit')
+        inside.id=expiry
+        zombies={outside,inside,edge}
+        ticks(1)
+        assert(observer.GetStatus().tracked==1,'admissions should advance only one entry per tick')
+        ticks(180)
+        local status=RegionManager.Population.GetStatus('test')
+        info=observer.GetStatus()
+        assert(info.tracked==3 and info.observed==3 and info.buckets==3 and info.passes>0,
+            'bounded reconciliation must catch up with a missed create event')
+        assert(status.ready and status.observed==2 and status.observer.registryObserved==2
+            and status.observer.censusObserved==2 and status.observer.loadedTiles==15,
+            'comparison must clip edge chunks and use existing covered tiles')
+
+        inside.x=1  -- Movement out of the region, while sharing a bucket with another zombie.
+        edge.id=-1 -- No death event when the engine virtualizes a zombie.
+        zombies={outside,inside}
+        ticks(160)
+        status=RegionManager.Population.GetStatus('test')
+        info=observer.GetStatus()
+        assert(info.tracked==2 and info.observed==2 and info.buckets==1,
+            'movement and unload must release old bucket counts')
+        assert(status.observer.registryObserved==0 and status.observer.censusObserved==0,
+            'the covered area must still report a comparison when empty')
+        assert(spawned==0 and #removed==0 and #notices==0,'observer must leave control decisions alone')
+        O.Enabled=false
+        cell.getZombieList=function() error('disabled observer read the engine list') end
+        ticks(1)
+        assert(not observer.GetStatus() and not RegionManager.Population.GetStatus('test').observer)
+    `, 'population observer reconciliation, clipping, movement and unload');
+
+    run(fixture + `
+        local O=C.Observer
+        local observer=RegionManager.PopulationObserver
+        O.Enabled=true
+        O.AdmissionsPerTick=1
+        O.VisitsPerTick=1
+        O.ReconcilePerTick=0
+        O.BudgetMs=2
+        autoEntries=false
+        cell.getZombieList=function() return list(zombies) end
+        local visited={}
+        local function track(x)
+            local object=zombie(x,1,0)
+            local getSquare=object.getCurrentSquare
+            function object:getCurrentSquare()
+                visited[self]=(visited[self] or 0)+1
+                workMs=workMs+O.BudgetMs
+                return getSquare(self)
+            end
+            zombies[#zombies+1]=object
+            createHandler(object)
+            return object
+        end
+        local first,second=track(5),track(6)
+        for i=1,70 do
+            track(7)
+            ticks(1)
+            assert(workMs<=O.BudgetMs,'observer exceeded shared work slice')
+            if visited[first] and visited[first]>=2 and visited[second] and visited[second]>=2 then break end
+        end
+        assert(visited[first]>=2 and visited[second]>=2 and observer.GetStatus().passes>=1,
+            'new arrivals must not prevent revisiting previously admitted entries')
+        first.detached=true
+        for i=1,200 do ticks(1) end
+        local info=observer.GetStatus()
+        assert(info.tracked==#zombies-1 and info.observed==#zombies-1,
+            'consecutive detached observations must release the retained entry')
+    `, 'population observer budget and stable traversal under arrivals');
+
+    console.log('Population coverage, proportional target, placement, work budgets, observer and persistence checks passed.');
 };

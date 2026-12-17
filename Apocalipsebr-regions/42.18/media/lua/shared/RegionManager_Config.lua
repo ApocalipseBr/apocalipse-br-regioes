@@ -300,11 +300,21 @@ RegionManager.Config.Population = {
     ActivationDistance = 96,
     MinPlayerDistance = 12,
     MinPrunePlayerDistance = 24,
-    PruneSpacingMs = 1000,
+    PruneBudgetMs = 10,
     FirstSpawnDelayMs = 30000,
     RetryMs = 5000,
     IntervalSeconds = 30,
-    SpawnSpacingMs = 1000
+    SpawnSpacingMs = 1000,
+    Observer = {
+        Enabled = true,
+        BudgetMs = 2,
+        MaxPending = 4096,
+        AdmissionsPerTick = 32,
+        VisitsPerTick = 64,
+        ReconcilePerTick = 32,
+        ComparisonPerTick = 32,
+        ComparisonIntervalMs = 5000
+    }
 }
 
 -- Export/Import paths (relative to Zomboid directory)
