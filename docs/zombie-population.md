@@ -69,23 +69,22 @@ player's position within the region before queuing the job. Duplicate entries
 share the same scan. A region with no nearby players, coverage, or tracked
 zombies retires from the queue until the next verified entry.
 
-The first addition becomes eligible 30 real seconds after the scan starts. Each
-coverage pass starts from the nearby players' current chunks and visits neighboring
-loaded chunks in batches. The rolling census skips chunks that have unloaded.
-Newly covered chunks get their own scan turns alongside the rolling census,
-so movement can bring new zombies into bookkeeping during an ongoing pass.
-Living zombies at `z=0` enter
-a reference set that deduplicates repeated observations. Placement
-can start while the census is still running.
+The first addition becomes eligible 30 real seconds after the census starts
+and after the registry's initial reconciliation and admissions. Each coverage
+pass starts at the nearby players' current chunks and visits neighboring loaded
+chunks in batches. The regional census reads registry buckets for those chunks.
+Newly covered chunks get their own turns alongside the rolling census. The
+controller checks each zombie's floor and live coordinates against the clipped
+chunk bounds and deduplicates it in the regional reference set. Placement can
+start while the regional census is still running.
 
 Once initialized, bookkeeping continues independently of spawn attempts,
 intervals, target completion and lifetime allowance. Maintenance alternates with
 placement work, rotating through rolling chunk coverage checks, stale-reference
-pruning and a rolling tile scan. Idle placement turns also run the census,
-including while the population is at target. Tile scans keep their cursor across
-spawns and loop continuously; a new spawn does not start a new regional census.
-Each tile's initial object-list length limits its scan, so arrivals cannot extend
-it indefinitely. Local or unrelated list changes do not abort bookkeeping.
+pruning and a rolling registry census. Idle placement turns also run the
+census, including while the population is at target. The cursor advances
+through buckets and resumes across ticks. Arrivals beyond the cursor are
+picked up on a subsequent pass.
 
 Spawning reads the current dense-array length before placement and again
 immediately before the engine spawn call. Successful additions enter that set
@@ -172,30 +171,26 @@ rebuilds formerly-water terrain, explicitly call the server-side
 
 ## Work budgets and freshness
 
-Global settings live in `RegionManager.Config.Population`. Each initial or
-rolling tile-scan turn uses `CensusBudgetMs=5` of wall-clock time. The scanner
-checks the clock after each moving object, finished tile, or skipped chunk and
-resumes the saved cursor on the next scan turn. Resuming a crowded tile includes
-reopening its square and moving-object list, and at least one pending object is
-processed per turn. A single unit of work can carry the turn past 5 ms because
-native calls run to completion. Non-zombie objects also consume scan time.
-Missing squares inside a loaded chunk contribute zero. The regional census
-uses the existing negative water cache. Idle placement turns add census work
-for both initial and rolling scans. Other maintenance turns probe at most eight chunks or check
-at most `MembersPerStep=8` references for stale entries when the region is at
-or below target.
+Global settings live in `RegionManager.Config.Population`. Each regional
+census turn has a 5 ms time slice (`CensusBudgetMs`), at most 64 bucket lookups
+(`CensusChunksPerStep`), and at most 128 zombie entries
+(`CensusEntriesPerStep`). Empty buckets count as zero while their loaded
+chunks still contribute to the target. The census resumes within crowded
+buckets and checks real chunk presence before consuming their entries.
+Other maintenance turns probe at most eight chunks or check up to eight
+tracked references for stale entries when the region is at or below target.
 Only one region advances per tick. After initialization its selected turns
 alternate between maintenance and placement, and maintenance rotates its three
-tasks. A tile scan gets at least one turn out of every six selected region
+tasks. A registry census gets at least one turn out of every six selected region
 turns with coverage and can use idle placement turns between them.
 On each selected turn, an overpopulated region also gets a
 `PruneBudgetMs=10` wall-clock slice for candidate checks, despawns, and
 overlapping membership updates. Once the budget is spent, the server returns
 to the tick loop. A native removal already in progress can run to completion.
 Overlapping regions' counts are updated before the next despawn.
-In addition, `DeathMembershipsPerTick=8` bounds queued death processing globally;
-the event callback itself only queues a cursor. A backlog can delay removal,
-and the reference count can temporarily overstate the living population.
+`DeathMembershipsPerTick=8` bounds queued death processing globally.
+The event removes the registry position and queues a cursor for the regional
+memberships. A backlog can temporarily overstate a region's living population.
 Other phases do at most eight chunk probes, four player reads, four
 region exclusion checks, or eight path-node expansions/validations, depending
 on its phase. Search performs at most 32 neighbor-square probes plus eight active
@@ -225,7 +220,7 @@ zombies in unvisited blocks may push the true regional count above its target
 before the census catches up. Reference membership prevents double counting a
 moving object, but arrivals can be missed until a later pass and departed/dead
 objects can remain until bounded cleanup.
-Local list shrinkage may skip entries until a subsequent scan. Memory grows
+Bucket membership changes can defer an entry until a subsequent census. Memory grows
 with the number of unique regional members; the count is not capped at the
 target. Large regions take longer to refresh without increasing per-tick work.
 When vanilla population, migration, or another mod pushes a region above its
@@ -247,7 +242,7 @@ Server-side diagnostics:
 ```lua
 local status = RegionManager.Population.GetStatus("population_example")
 -- phase, reason, target, issued, budget, observed, cachedWaterTiles,
--- loadedTarget, loadedTiles, scanStarted, censusTiles, censusElapsedMs, ready,
+-- loadedTarget, loadedTiles, scanStarted, censusChunks, censusEntries, censusElapsedMs, ready,
 -- searchNodes, expandedNodes,
 -- maintenancePhase (1=coverage, 2=prune, 3=tiles); status is nil before an accepted entry.
 -- observed is the current reference-array length, not a partial-pass count.
@@ -258,9 +253,8 @@ false) for registration, initial scan start/completion, rolling scan progress, p
 successful additions through the existing `RegionManager.Log` logging path.
 Progress is logged at most once every five seconds per region across scan passes.
 `tracked 3/5 (loaded target), configuredTarget=10, loadedTiles=512/1024`
-means three tracked zombies against a loaded target of five. `tiles` is the
-number of tiles finished in the current scan pass, and `elapsedMs` is the wall
-time since that pass started. A count below the loaded target allows placement
+means three tracked zombies against a loaded target of five. `censusChunks` and `censusEntries` report progress through the current
+census. `elapsedMs` is elapsed wall time since that census started. A count below the loaded target allows placement
 to proceed subject to the other spawn checks. A surplus suppresses additions.
 Pruning removes invalid or departed references. Repeated pause
 reasons are suppressed until the reason changes or initialization restarts.
@@ -271,62 +265,41 @@ The scanner retains no square or object-list references. The runtime member
 array deliberately retains zombie references until removal or invalidation;
 scalar diagnostics never expose those objects.
 
-## Registry and count comparisons
+## Shared zombie registry
 
-`RegionManager.Config.Population.Observer.Enabled` defaults to `true` and enables
-count comparisons. The registry runs on the dedicated server, including when
-no configured region is active. A positive global cap keeps the registry
-running even when comparisons are disabled.
+The registry runs on the dedicated server whenever population control is
+enabled, including when no named region is active. `OnZombieCreate` queues
+each object once. The registry admits it on a later tick and reconciles a
+small slice of the engine's live zombie list to discover objects already
+present at startup or missed by the hook. Regional spawning waits until the
+first live-list pass and the admissions queued during that pass have finished.
 
-`OnZombieCreate` queues each object at most once. The observer admits it on a
-later tick and reconciles a small slice of the engine's live zombie list for
-objects missed by the hook or already present at startup. Admitted objects
-move through two alternating queues. New arrivals join the following pass,
-so the pass in progress can finish even during continuous spawning. An
-unloaded or dead object loses its observation on the next visit. A missing
-square removes the observation immediately and releases the tracked reference
-after a second consecutive miss.
+Admitted objects move through two alternating queues. New arrivals join the
+following pass so they cannot extend the one in progress. Unloaded or dead
+objects lose their bucket membership on the next visit. A missing square
+clears the bucket membership immediately and releases the tracked reference
+after a second consecutive miss. Regiões removals and received death events
+clear their bucket entries immediately.
 
-The registry stores counts by 8×8 chunk, floor, and tile. For a regional
-comparison it uses the current controller's captured coverage footprint,
-including empty chunks. Fully covered chunks use their bucket totals and
-boundary chunks count only in-bounds tiles. This comparison needs only the
-cached coverage and bucket counts. Both counts are rolling observations. A zombie
-can move between readings, and the coverage list can be replaced while a
-comparison is in progress.
-
-The observer has a shared 2 ms Lua time slice and independent per-tick
-limits for admissions (32), tracked visits (64), engine list reads (32), and
-comparison steps (32). A comparison step reads one full chunk or one clipped
-tile. Pending discoveries are capped at 4096. Reconciliation retries
-discoveries that were missed or dropped. These are work limits. The final
-operation in a slice can finish after the timer threshold.
+The registry has a shared 2 ms time slice and independent per-tick limits
+for admissions (32), tracked visits (64), and engine list reads (32).
+Pending discoveries are capped at 4096. Reconciliation pauses at a full queue
+and retries when space becomes available. Regional census work uses its own
+slice. An engine call already underway can finish after its time limit.
 
 ```lua
 local registry = RegionManager.PopulationObserver.GetStatus()
 -- tracked, observed, buckets, pending, droppedDiscoveries, engineListSize,
--- passes, lastPassMs, loadedCap, globalDespawned
-
-local region = RegionManager.Population.GetStatus("population_example")
-local comparison = region and region.observer
--- registryObserved, censusObserved, censusReady, loadedTiles, loadedTarget,
--- durationMs, ageMs, coverageReplaced
+-- passes, lastPassMs, ready, loadedCap, globalDespawned
 ```
-
-The square census count and loaded footprint are captured when the comparison
-starts. `coverageReplaced` reports whether the controller committed another
-coverage pass before the comparison finished. With **Debug logs** enabled,
-completed comparisons are logged at most once every five seconds per region.
-A sustained backlog, long pass times, or a count gap that persists while an
-area is stable can help explain a delayed global cap.
 
 ## Optional global loaded zombie cap
 
-In the **RegionManager** sandbox page, set **Global loaded zombie cap**
-(`RegionManager.LoadedZombieCap`) to a positive integer. The default **0** gives
-observe-only behavior for the registry. The regional controller continues to
-use its square census and regional targets. Regiões pauses its own additions
-while the live list is at or above the global limit.
+**Global loaded zombie cap** (`RegionManager.LoadedZombieCap`) defaults to
+**3,000** on the RegionManager sandbox page. Set it to **0** to disable global
+pruning. Regiões pauses its additions while the live list is at or above a
+positive global limit. An existing server with an explicit value keeps that
+value.
 
 When both the registry count and the live zombie list exceed the cap, the global
 worker rotates through occupied chunk-and-floor buckets, checking one candidate
@@ -360,9 +333,9 @@ missing floors, vehicles, collision, safehouses, other players, and per-tick wor
 limits. It also exercises pathable door/window/fence edges, north/west stair
 ascents and descents, distant-player search at ten ticks/second, partial neighbor
 expansion, live geometry revalidation and persistent floor-specific water
-exclusions. Local-census cases cover time-budget checkpoints on crowded tiles,
-cheap tiles beyond the former square quota, non-zombie objects, unrelated zombie-list churn, large incremental
-scans, progress/completion logs and clipped chunk boundaries. Reference-set
+exclusions. Census cases cover registry startup, crowded buckets, unrelated
+zombie-list churn, progress logs, clipped chunk boundaries, and the absence
+of square-occupant scans. Reference-set
 cases verify duplicate observations, movement ahead of the scanner, above-target
 counts, death callbacks and missed callbacks, bounded death removal across 12
 overlapping regions, departures, detached/reused objects, maintenance throttling,

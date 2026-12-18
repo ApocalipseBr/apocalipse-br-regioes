@@ -9,7 +9,7 @@ Custom region management for Project Zomboid multiplayer servers. Divides the ga
 
 Latest-version regional zombie population additions are documented in
 [Zombie population control](docs/zombie-population.md): explicit count targets
-scaled by loaded chunk coverage, incremental server census and walking
+scaled by loaded chunk coverage, an incremental registry census and walking
 checks, and persisted spawn budgets. Regions opt in with
 `zombiePopulationTarget` in `customProperties`.
 

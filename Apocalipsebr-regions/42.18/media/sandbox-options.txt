@@ -177,7 +177,7 @@ option RegionManager.LoadedZombieCap
     type = integer,
     min = 0,
     max = 65535,
-    default = 0,
+    default = 3000,
     page = RegionManager,
     translation = RegionManager_LoadedZombieCap,
 }

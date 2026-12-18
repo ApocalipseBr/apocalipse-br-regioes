@@ -38,7 +38,7 @@
     "Sandbox_RegionManager_DebugMode": "Debug logs",
     "Sandbox_RegionManager_DebugMode_tooltip": "Enables RegionManager diagnostic logs, including population registration, activation, pauses and additions, map form submissions, and forced PvP policy changes and safety requests. Disabled by default. Server population logs and client PvP logs appear in their respective consoles.",
     "Sandbox_RegionManager_LoadedZombieCap": "Global loaded zombie cap",
-    "Sandbox_RegionManager_LoadedZombieCap_tooltip": "Set to 0 for observe-only mode. A positive limit enables gradual server-wide despawning of eligible loaded zombies and pauses Regioes population additions at the limit. Zombies near living players, zombies with a target, reanimated players, and zombies with a registered module outfit are protected.",
+    "Sandbox_RegionManager_LoadedZombieCap_tooltip": "Defaults to 3,000. Set to 0 to disable global pruning. A positive limit enables gradual server-wide despawning of eligible loaded zombies and pauses Regioes population additions at the limit. Zombies near living players, zombies with a target, reanimated players, and zombies with a registered module outfit are protected.",
     "Sandbox_RegionManager_DecisionCacheTtlEpochs": "Decision cache TTL (epochs)",
     "Sandbox_RegionManager_DecisionCacheTtlEpochs_tooltip": "How long a persistentID decision stays in client memory before expiry. Higher values reduce server roundtrips; lower values clear stale entries faster.",
     "Sandbox_RegionManager_DecisionCacheSweepEveryEpochs": "Decision sweep interval (epochs)",
