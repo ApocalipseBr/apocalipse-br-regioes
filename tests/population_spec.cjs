@@ -5,6 +5,7 @@ module.exports = function(mod, run) {
     const root = path.join(mod, '42.18/media/lua');
     const config = fs.readFileSync(path.join(root, 'shared/RegionManager_Config.lua'), 'utf8');
     const source = fs.readFileSync(path.join(root, 'server/RegionManager_Population.lua'), 'utf8');
+    const moduleSource = fs.readFileSync(path.join(root, 'shared/RegionManager_ZombieModules.lua'), 'utf8');
     const observerSource = fs.readFileSync(path.join(root, 'server/RegionManager_PopulationObserver.lua'), 'utf8');
     const populationClient = fs.readFileSync(path.join(root, 'client/RegionManager_PopulationClient.lua'), 'utf8');
     const client = fs.readFileSync(path.join(root, 'client/RegionManager_ClientTick.lua'), 'utf8');
@@ -142,6 +143,13 @@ module.exports = function(mod, run) {
             function object:isDead() return self.dead end
             function object:getTarget() return self.target end
             function object:isReanimatedPlayer() return self.reanimated end
+            function object:hasModData() return self.modData~=nil end
+            function object:getModData() return self.modData end
+            function object:shouldDressInRandomOutfit() return self.randomOutfit==true end
+            function object:getOutfitName()
+                assert(not self.randomOutfit,'pruning must not dress a zombie to inspect its outfit')
+                return self.outfitName
+            end
             function object:getCurrentSquare()
                 if self.detached then return nil end
                 for _,live in ipairs(zombies) do
@@ -184,6 +192,8 @@ module.exports = function(mod, run) {
         Events={OnTick={Add=function(fn) tick=fn end},OnZombieDead={Add=function(fn) deathHandler=fn end},
             OnZombieCreate={Add=function(fn) createHandler=fn end},
             OnClientCommand={Add=function(fn) entryHandler=fn end}}
+        local function loadZombieModules() ${moduleSource} end
+        loadZombieModules()
         local function loadObserver() ${observerSource} end
         loadObserver()
         local function loadModule() ${source} end
@@ -1051,5 +1061,149 @@ module.exports = function(mod, run) {
             'consecutive detached observations must release the retained entry')
     `, 'population observer budget and stable traversal under arrivals');
 
-    console.log('Population coverage, proportional target, placement, work budgets, observer and persistence checks passed.');
+    run(fixture + `
+        local O=C.Observer
+        local observer=RegionManager.PopulationObserver
+        O.Enabled=true
+        O.RemovalsPerTick=1
+        O.BucketChecksPerTick=8
+        autoEntries=false
+        measurePrune=true
+        removalCost=O.BudgetMs
+        worldSquares={}
+        cell.getZombieList=function() return list(zombies) end
+        SandboxVars={RegionManager={LoadedZombieCap=0}}
+        players[2]=player(2,80,1,1)
+        local function track(x)
+            local object=zombie(x,1,0)
+            worldSquares[x..':1:0']={}
+            zombies[#zombies+1]=object
+            createHandler(object)
+            return object
+        end
+        local west,east={},{}
+        for _,x in ipairs({32,33,34}) do west[track(x).id]=true end
+        for _,x in ipairs({48,49,50}) do east[track(x).id]=true end
+        local nearby, otherPlayer, targeted, reanimated=track(0),track(79),track(110),track(118)
+        targeted.target, reanimated.reanimated={},true
+        ticks(25)
+        assert(#zombies==10 and #removed==0 and observer.GetStatus().observed==10,
+            'cap zero must keep the registry in observe-only mode')
+
+        SandboxVars.RegionManager.LoadedZombieCap=6
+        ticks(80)
+        local info=observer.GetStatus()
+        assert(info.loadedCap==6 and info.globalDespawned==4 and info.engineListSize==6
+            and info.observed==6 and #notices==4, 'cap should drain to its limit through normal removals')
+        local last, westRemoved, eastRemoved=nil,0,0
+        for i,notice in ipairs(notices) do
+            assert(notice.id==notice.outfit and (west[notice.id] or east[notice.id]),
+                'candidate must keep its network identity and skip all protected zombies')
+            local side=west[notice.id] and 'west' or 'east'
+            assert(side~=last, 'crowded buckets should share removals across ticks')
+            last=side
+            if side=='west' then westRemoved=westRemoved+1 else eastRemoved=eastRemoved+1 end
+            assert(i==1 or removed[i]~=removed[i-1], 'global removal count exceeded its per-tick quota')
+            assert(removalOffsets[i]<O.BudgetMs,'a removal started after the shared deadline')
+        end
+        assert(westRemoved==2 and eastRemoved==2 and #zombies==6, 'crowded buckets lost unequal shares')
+        SandboxVars.RegionManager.LoadedZombieCap=0
+        ticks(10)
+        assert(#removed==4 and observer.GetStatus().loadedCap==0)
+    `, 'global population opt-in, density balance, player protection and per-tick removal limits');
+
+    run(fixture + `
+        local observer=RegionManager.PopulationObserver
+        SandboxVars={RegionManager={LoadedZombieCap=5}}
+        autoEntries=false
+        measurePrune=true
+        worldSquares={}
+        cell.getZombieList=function() return list(zombies) end
+        local function track(x,protected)
+            local object=zombie(x,1,0)
+            if protected then object.target={} end
+            worldSquares[x..':1:0']={}
+            zombies[#zombies+1]=object
+            createHandler(object)
+            return object
+        end
+        for x=40,43 do track(x,true) end
+        local unloaded=track(48)
+        local first,second=track(56),track(64)
+        chunkAvailable=function(x) return x~=48 end
+        ticks(150)
+        assert(#removed==2 and #zombies==5 and observer.GetStatus().globalDespawned==2,
+            'a protected dense bucket must not block a later sparse-bucket pass')
+        for _,notice in ipairs(notices) do
+            assert(notice.id==first.id or notice.id==second.id,
+                'pruning must recheck actual chunk presence')
+        end
+        assert(zombies[5]==unloaded, 'a stale registry observation is ineligible for removal')
+    `, 'global population sparse fallback and live chunk validation');
+
+    run(fixture + `
+        local observer=RegionManager.PopulationObserver
+        C.Observer.Enabled=true
+        C.Observer.RemovalsPerTick=4
+        SandboxVars={RegionManager={LoadedZombieCap=0}}
+        measurePrune=true
+        cell.getZombieList=function() return list(zombies) end
+        local zones=RegionManager.Server.registeredZones
+        local props={zombiePopulationTarget=100,zombiePopulationBudget=0,zombieRespawn=true}
+        zones.test.properties=props
+        zones.overlap=zone('overlap',props)
+        local a,b=zombie(28,1,0),zombie(29,1,0)
+        zombies={a,b}
+        createHandler(a); createHandler(b)
+        ticks(250)
+        assert(RegionManager.Population.GetStatus('test').observed==2)
+        assert(RegionManager.Population.GetStatus('overlap').observed==2)
+        SandboxVars.RegionManager.LoadedZombieCap=1
+        ticks(150)
+        assert(observer.GetStatus().globalDespawned==1 and #removed==1)
+        assert(RegionManager.Population.GetStatus('test').observed==1)
+        assert(RegionManager.Population.GetStatus('overlap').observed==1,
+            'the global removal must detach all regional memberships')
+        props.zombiePopulationBudget=5
+        RegionManager.Server.registeredZones={test=zones.test}
+        ticks(600)
+        assert(spawned==0, 'regional additions must pause at the cap')
+        zombies[1].dead=true
+        zombies={}
+        ticks(800)
+        assert(spawned==1 and #zombies==1, 'regional additions must resume up to the cap')
+    `, 'global population overlapping memberships and regional spawn gate');
+
+    run(fixture + `
+        local region=RegionManager.Server.registeredZones.test
+        region.bounds.maxX=29
+        region.properties.zombiePopulationTarget=1
+        region.properties.zombiePopulationBudget=0
+        RegionManager.ZombieModules.register({id='boss',outfitNames={'BossOutfit'}})
+        local named, attached, ordinary=zombie(27,1,0),zombie(28,1,0),zombie(29,1,0)
+        named.outfitName='BossOutfit'
+        attached.modData={Apocalipse_TSY_ForceModuleId='boss'}
+        attached.randomOutfit, ordinary.randomOutfit=true,true
+        zombies={named,attached,ordinary}
+        ticks(200)
+        assert(#zombies==2 and #notices==1 and notices[1].id==ordinary.id,
+            'regional pruning must spare both registered outfits and attached module zombies')
+        assert(RegionManager.Population.GetStatus('test').observed==2,
+            'protected module zombies must still count toward regional targets')
+
+        local outsideNamed,outsideOrdinary=zombie(30,1,0),zombie(31,1,0)
+        outsideNamed.outfitName='BossOutfit'
+        outsideOrdinary.outfitName='OrdinaryOutfit'
+        zombies[3],zombies[4]=outsideNamed,outsideOrdinary
+        cell.getZombieList=function() return list(zombies) end
+        SandboxVars={RegionManager={LoadedZombieCap=1}}
+        measurePrune=true
+        ticks(200)
+        assert(#zombies==3 and #notices==2 and notices[2].id==outsideOrdinary.id,
+            'global pruning must spare registered outfits even outside configured regions')
+        assert(RegionManager.PopulationObserver.GetStatus().observed==3,
+            'protected module zombies must still count toward the global target')
+    `, 'registered zombie modules are exempt from regional and global pruning');
+
+    console.log('Population coverage, proportional target, placement, work budgets, observer, global cap and persistence checks passed.');
 };

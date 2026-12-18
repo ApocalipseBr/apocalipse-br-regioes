@@ -104,8 +104,9 @@ an expansion, despawning uses the configured target as a conservative upper boun
 Once coverage is known,
 despawning uses the positive loaded target. The selected region gets a 10 ms
 despawn slice, checks newly scanned zombies for removal on that same turn, and
-uses any remaining time to revisit tracked members. Reanimated players,
-zombies with targets, and zombies within 24 tiles of any living player are skipped.
+uses any remaining time to revisit tracked members. Pruning skips reanimated
+players, zombies with targets, zombies within 24 tiles of a living player, and
+zombies with a registered module outfit or server module attachment.
 Despawn does not spend or refund the region's lifetime spawn allowance and
 works when replenishment is disabled. Clients remove the matching zombie
 when notified by the server.
@@ -226,12 +227,10 @@ moving object, but arrivals can be missed until a later pass and departed/dead
 objects can remain until bounded cleanup.
 Local list shrinkage may skip entries until a subsequent scan. Memory grows
 with the number of unique regional members; the count is not capped at the
-target. Large regions take longer to refresh without increasing per-tick work. A
-region that becomes over target through vanilla population materialization,
-immigration or other mods is left alone and receives no further additions.
-No loaded surplus or unloaded native records are deleted. Consequently the
-observed count and allowance govern this module's observed decision to add; they cannot
-guarantee an absolute population ceiling against other game systems.
+target. Large regions take longer to refresh without increasing per-tick work.
+When vanilla population, migration, or another mod pushes a region above its
+target, the controller pauses additions and prunes eligible loaded zombies in
+bounded batches.
 
 ## Persistence and diagnostics
 
@@ -272,12 +271,12 @@ The scanner retains no square or object-list references. The runtime member
 array deliberately retains zombie references until removal or invalidation;
 scalar diagnostics never expose those objects.
 
-## Observe-only registry
+## Registry and count comparisons
 
-`RegionManager.Config.Population.Observer.Enabled` defaults to `true`. The
-observer runs on the dedicated server, including when no configured region is
-active. It leaves the existing square census, spawn and despawn decisions,
-and saved population budgets in use.
+`RegionManager.Config.Population.Observer.Enabled` defaults to `true` and enables
+count comparisons. The registry runs on the dedicated server, including when
+no configured region is active. A positive global cap keeps the registry
+running even when comparisons are disabled.
 
 `OnZombieCreate` queues each object at most once. The observer admits it on a
 later tick and reconciles a small slice of the engine's live zombie list for
@@ -291,8 +290,8 @@ after a second consecutive miss.
 The registry stores counts by 8×8 chunk, floor, and tile. For a regional
 comparison it uses the current controller's captured coverage footprint,
 including empty chunks. Fully covered chunks use their bucket totals and
-boundary chunks count only in-bounds tiles. The observer does not issue its
-own chunk or square lookups. Both counts are rolling observations. A zombie
+boundary chunks count only in-bounds tiles. This comparison needs only the
+cached coverage and bucket counts. Both counts are rolling observations. A zombie
 can move between readings, and the coverage list can be replaced while a
 comparison is in progress.
 
@@ -306,7 +305,7 @@ operation in a slice can finish after the timer threshold.
 ```lua
 local registry = RegionManager.PopulationObserver.GetStatus()
 -- tracked, observed, buckets, pending, droppedDiscoveries, engineListSize,
--- passes, lastPassMs
+-- passes, lastPassMs, loadedCap, globalDespawned
 
 local region = RegionManager.Population.GetStatus("population_example")
 local comparison = region and region.observer
@@ -318,9 +317,39 @@ The square census count and loaded footprint are captured when the comparison
 starts. `coverageReplaced` reports whether the controller committed another
 coverage pass before the comparison finished. With **Debug logs** enabled,
 completed comparisons are logged at most once every five seconds per region.
-A sustained backlog, long pass times, or a count gap that persists while the
-area is stable are useful signals when deciding whether to use the registry
-for control.
+A sustained backlog, long pass times, or a count gap that persists while an
+area is stable can help explain a delayed global cap.
+
+## Optional global loaded zombie cap
+
+In the **RegionManager** sandbox page, set **Global loaded zombie cap**
+(`RegionManager.LoadedZombieCap`) to a positive integer. The default **0** gives
+observe-only behavior for the registry. The regional controller continues to
+use its square census and regional targets. Regiões pauses its own additions
+while the live list is at or above the global limit.
+
+When both the registry count and the live zombie list exceed the cap, the global
+worker rotates through occupied chunk-and-floor buckets, checking one candidate
+per bucket turn. It starts with buckets above their share of the cap
+(`floor(cap / occupied buckets)`). If a round makes no progress, the next
+round also considers sparser buckets. This gives crowded areas priority and
+lets pruning proceed when their candidates are protected.
+
+Each global removal requires a fresh square and loaded-chunk check. Living
+players protect zombies closer than 24 tiles horizontally, on any floor.
+Both regional and global pruning protect zombies with a target, reanimated
+players, and zombies with a registered module outfit or an active server module
+attachment. Protected module zombies still count toward population targets.
+The global worker shares the registry's 2 ms slice, checks up to 24 buckets,
+and removes up to
+four zombies per server tick. Removals update overlapping regional ledgers
+through the existing bounded cleanup and use the same multiplayer notification.
+
+The cap converges as registry entries are refreshed and eligible candidates
+become available. The count can stay above the limit while zombies are
+protected or streaming in. It applies to loaded zombies only. Server status
+reports the configured limit as `loadedCap` and successful global removals
+since registry initialization as `globalDespawned`.
 
 ## Validation
 
@@ -337,8 +366,10 @@ scans, progress/completion logs and clipped chunk boundaries. Reference-set
 cases verify duplicate observations, movement ahead of the scanner, above-target
 counts, death callbacks and missed callbacks, bounded death removal across 12
 overlapping regions, departures, detached/reused objects, maintenance throttling,
-set reuse across additions and unload/disable cleanup. The global zombie
-list stub throws if accessed. It runs through `npm test` and package validation.
+set reuse across additions and unload/disable cleanup. The global cap cases
+exercise opt-in behavior, density scheduling, player and zombie protections,
+live chunk validation, overlapping memberships, spawn gating, and per-tick
+limits. The suite runs through `npm test` and package validation.
 
 These game-API stubs cannot verify actual Kahlua overload dispatch, native
 collision geometry, chunk-streaming timing, multiplayer replication or frame

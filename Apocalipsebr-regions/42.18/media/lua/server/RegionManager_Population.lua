@@ -1,12 +1,14 @@
 -- Server-authoritative, bounded population control. No chunk loading requests.
 if not isServer() then return end
 require "RegionManager_Config"
+require "RegionManager_ZombieModules"
 require "RegionManager_PopulationObserver"
 
 RegionManager.Population = {}
 local Population = RegionManager.Population
 local C = RegionManager.Config.Population
 local Observer = RegionManager.PopulationObserver
+local ZombieModules = RegionManager.ZombieModules
 local jobs, registry = {}, nil
 local active, background, turn
 local saved, lastSpawn = nil, -math.huge
@@ -598,27 +600,59 @@ local function inspectMember(job, cell, index)
     return entry, square
 end
 
-local function checkPruneCandidate(job, cell, entry, square, players, started)
-    local zombie = entry.zombie
-    if entry.onlineId == -1 or zombie:getTarget() or zombie:isReanimatedPlayer() then return end
+local function protectedFromPrune(zombie)
+    if zombie:getTarget() or zombie:isReanimatedPlayer() then return true end
+    if not ZombieModules.hasRegisteredOutfits() then return false end
+    -- Server attachment records the module even when the outfit visual is pending.
+    if zombie:hasModData()
+        and ZombieModules.getById(zombie:getModData().Apocalipse_TSY_ForceModuleId) then return true end
+    -- getOutfitName dresses zombies whose random outfit has not been chosen.
+    return not zombie:shouldDressInRandomOutfit() and ZombieModules.getByOutfit(zombie:getOutfitName()) ~= nil
+end
+
+local function clearOfPlayers(zombie, players, started, budget)
     local x, y = zombie:getX(), zombie:getY()
     -- A player can move between ticks. Only remove after a fresh, complete check.
     for index = 0, players:size()-1 do
-        if budgetSpent(started,C.PruneBudgetMs) then return end
+        if budgetSpent(started,budget) then return false end
         local player = players:get(index)
         if player and not player:isDead() then
             local dx, dy = player:getX()-x, player:getY()-y
-            if dx*dx+dy*dy < C.MinPrunePlayerDistance*C.MinPrunePlayerDistance then return end
+            if dx*dx+dy*dy < C.MinPrunePlayerDistance*C.MinPrunePlayerDistance then return false end
         end
     end
-    if budgetSpent(started,C.PruneBudgetMs)
-        or not cell:getChunkForGridSquare(square:getX(),square:getY(),job.policy.z)
-        or budgetSpent(started,C.PruneBudgetMs) then return end
+    return not budgetSpent(started,budget)
+end
+
+local function despawn(zombie, onlineId, outfitId)
     pendingDespawn = detachMemberships(zombie)
     VirtualZombieManager.instance:removeZombieFromWorld(zombie)
+    sendServerCommand("RegionManager","PopulationZombieRemoved",{id=onlineId,outfit=outfitId})
+end
+
+local function checkPruneCandidate(job, cell, entry, square, players, started)
+    local zombie = entry.zombie
+    if entry.onlineId == -1 or protectedFromPrune(zombie) then return end
+    if not clearOfPlayers(zombie,players,started,C.PruneBudgetMs)
+        or not cell:getChunkForGridSquare(square:getX(),square:getY(),job.policy.z)
+        or budgetSpent(started,C.PruneBudgetMs) then return end
+    despawn(zombie,entry.onlineId,entry.outfitId)
     removeMember(job,zombie)
     job.despawned = (job.despawned or 0) + 1
-    sendServerCommand("RegionManager","PopulationZombieRemoved",{id=entry.onlineId,outfit=entry.outfitId})
+    return true
+end
+
+local function tryGlobalDespawn(cell, zombie, square, players, started, budget)
+    if pendingDespawn or budgetSpent(started,budget) then return nil end
+    local id = zombie:getOnlineID()
+    if id == -1 or zombie:isDead() or protectedFromPrune(zombie) then return false end
+    if not clearOfPlayers(zombie,players,started,budget) then return false end
+    local x, y, z = square:getX(), square:getY(), square:getZ()
+    if not cell:getChunkForGridSquare(x,y,z) then return false end
+    if budgetSpent(started,budget) then return nil end
+    if cell:getGridSquare(x,y,z) ~= square then return false end
+    if budgetSpent(started,budget) then return nil end
+    despawn(zombie,id,zombie:getPersistentOutfitID())
     return true
 end
 
@@ -694,6 +728,10 @@ local function spawn(job, cell, p, time)
         job.safetyStart, job.safetyIndex = nil, 0
         return
     end
+    if Observer.AtLoadedCap(cell) then
+        suspend(job,time,"global loaded zombie cap")
+        return
+    end
     local result = addZombiesInOutfit(c.x,c.y,z,1,nil,nil)
     local added = result and result:size() or 0
     if added > 0 then remember(job,result:get(0)) end
@@ -723,7 +761,7 @@ local function step(job, cell, time)
     end
     if job.phase == "idle" then
         if not job.loadedTarget or data.issued >= job.policy.budget or (not job.policy.respawn and data.completed)
-            or (data.nextAt or 0) > time then return false end
+            or (data.nextAt or 0) > time or Observer.AtLoadedCap(cell) then return false end
         job.phase, job.playerIndex, job.playerId = "players", 0, nil
     end
     if job.phase == "players" then
@@ -868,7 +906,11 @@ end
 
 function Population.Tick()
     if not syncRegistry() or (not active.head and not background.head) then
-        Observer.Tick(Observer.Enabled() and getCell())
+        for _ = 1, C.DeathMembershipsPerTick do
+            if not pendingDespawn then break end
+            if not removeNextMembership(pendingDespawn) then pendingDespawn = nil end
+        end
+        Observer.Tick(Observer.Enabled() and getCell(),nil,not pendingDespawn and tryGlobalDespawn)
         return
     end
     drainDeaths()
@@ -889,7 +931,7 @@ function Population.Tick()
     if not uncovered(job) then enqueue(active,job)
     elseif job.hasNearbyPlayer then enqueue(background,job)
     else job.queued = false end
-    Observer.Tick(cell,job)
+    Observer.Tick(cell,job,not pendingDespawn and tryGlobalDespawn)
 end
 
 -- Scalar diagnostics; never expose retained zombie/square references.

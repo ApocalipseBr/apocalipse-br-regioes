@@ -172,6 +172,16 @@ option RegionManager.DebugMode
     translation = RegionManager_DebugMode,
 }
 
+option RegionManager.LoadedZombieCap
+{
+    type = integer,
+    min = 0,
+    max = 65535,
+    default = 0,
+    page = RegionManager,
+    translation = RegionManager_LoadedZombieCap,
+}
+
 option RegionManager.DecisionCacheTtlEpochs
 {
     type = integer,

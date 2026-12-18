@@ -313,7 +313,9 @@ RegionManager.Config.Population = {
         VisitsPerTick = 64,
         ReconcilePerTick = 32,
         ComparisonPerTick = 32,
-        ComparisonIntervalMs = 5000
+        ComparisonIntervalMs = 5000,
+        BucketChecksPerTick = 24,
+        RemovalsPerTick = 4
     }
 }
 

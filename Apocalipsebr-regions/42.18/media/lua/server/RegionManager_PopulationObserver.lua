@@ -1,24 +1,41 @@
--- Read-only diagnostics for the active server population.
+-- Shared registry for population diagnostics and opt-in global pruning.
 if not isServer() then return end
 require "RegionManager_Config"
 
 local Observer = {}
 RegionManager.PopulationObserver = Observer
-local C = RegionManager.Config.Population.Observer
-local pending, current, following, entries, buckets
+local PopulationConfig = RegionManager.Config.Population
+local C = PopulationConfig.Observer
+local pending, current, following, entries, buckets, occupiedBuckets
+local capSweep, globalDespawned
 local pendingCount, tracked, observed, bucketCount, dropped
 local cursor, engineSize, lane, passes, passStarted, passMs
 local session = 0
 
 local function reset()
     session = session + 1
-    pending, current, following, entries, buckets = {}, {}, {}, {}, {}
+    pending, current, following, entries, buckets, occupiedBuckets = {}, {}, {}, {}, {}, {}
+    capSweep, globalDespawned = {index=1}, 0
     pendingCount, tracked, observed, bucketCount, dropped = 0, 0, 0, 0, 0
     cursor, engineSize, lane, passes, passStarted, passMs = 0, 0, 1, 0, nil, nil
 end
 
+local function loadedCap()
+    local options = SandboxVars and SandboxVars.RegionManager
+    local limit = options and options.LoadedZombieCap
+    if PopulationConfig.Enabled ~= false and type(limit) == "number" and limit >= 1 and limit <= 65535 then
+        return math.floor(limit)
+    end
+    return 0
+end
+
 function Observer.Enabled()
-    return C.Enabled
+    return C.Enabled or loadedCap() > 0
+end
+
+function Observer.AtLoadedCap(cell)
+    local limit = loadedCap()
+    return limit > 0 and cell:getZombieList():size() >= limit
 end
 
 local function push(queue, entry)
@@ -59,12 +76,21 @@ local function clearPosition(entry)
     if not bucket then return end
     local tileCount = bucket.tiles[entry.tile] - 1
     bucket.tiles[entry.tile] = tileCount > 0 and tileCount or nil
+    local members, index = bucket.members, entry.bucketIndex
+    local last = members[bucket.count]
+    members[index] = last
+    members[bucket.count] = nil
+    last.bucketIndex = index
     bucket.count, observed = bucket.count - 1, observed - 1
     if bucket.count == 0 then
         buckets[entry.key] = nil
+        local lastBucket = occupiedBuckets[bucketCount]
+        occupiedBuckets[bucket.index] = lastBucket
+        occupiedBuckets[bucketCount] = nil
+        lastBucket.index = bucket.index
         bucketCount = bucketCount - 1
     end
-    entry.bucket, entry.key, entry.tile = nil, nil, nil
+    entry.bucket, entry.key, entry.tile, entry.bucketIndex = nil, nil, nil, nil
 end
 
 local function observe(entry)
@@ -83,18 +109,27 @@ local function observe(entry)
     local x, y, z = square:getX(), square:getY(), square:getZ()
     local key = bucketKey(math.floor(x/8),math.floor(y/8),z)
     local tile = tileKey(x,y)
-    if entry.key == key and entry.tile == tile then return true end
+    if entry.key == key and entry.tile == tile then return true,square end
+    if entry.key == key then
+        local bucket = entry.bucket
+        local tileCount = bucket.tiles[entry.tile] - 1
+        bucket.tiles[entry.tile] = tileCount > 0 and tileCount or nil
+        bucket.tiles[tile] = (bucket.tiles[tile] or 0) + 1
+        entry.tile = tile
+        return true,square
+    end
     clearPosition(entry)
     local bucket = buckets[key]
     if not bucket then
-        bucket = {count=0,tiles={}}
-        buckets[key] = bucket
         bucketCount = bucketCount + 1
+        bucket = {count=0,tiles={},members={},index=bucketCount,cursor=1}
+        buckets[key], occupiedBuckets[bucketCount] = bucket, bucket
     end
     bucket.count, observed = bucket.count + 1, observed + 1
     bucket.tiles[tile] = (bucket.tiles[tile] or 0) + 1
-    entry.bucket, entry.key, entry.tile = bucket, key, tile
-    return true
+    bucket.members[bucket.count] = entry
+    entry.bucket, entry.key, entry.tile, entry.bucketIndex = bucket, key, tile, bucket.count
+    return true,square
 end
 
 local function admit()
@@ -154,7 +189,7 @@ local function finishComparison(job, scan, time)
 end
 
 local function compare(job)
-    if not job or not job.loadedChunks then return false end
+    if not C.Enabled or not job or not job.loadedChunks then return false end
     local scan, time = job.observerScan, getTimestampMs()
     if not scan or scan.session ~= session then
         local previous = job.observerResult
@@ -188,36 +223,82 @@ end
 local workers = {admit,revisit,reconcile,compare}
 local limits = {"AdmissionsPerTick","VisitsPerTick","ReconcilePerTick","ComparisonPerTick"}
 
-function Observer.Tick(cell, job)
-    if not Observer.Enabled() or not cell then
+local function enforceCap(cell, list, limit, started, tryRemove)
+    if observed <= limit or engineSize <= limit then
+        capSweep.remaining, capSweep.removed, capSweep.relaxed = nil, nil, nil
+        return
+    end
+    local players, removed = getOnlinePlayers(), 0
+    for _ = 1, math.min(C.BucketChecksPerTick,bucketCount) do
+        if removed >= C.RemovalsPerTick or observed <= limit or engineSize <= limit
+            or getTimestampMs()-started >= C.BudgetMs then return end
+        if not capSweep.remaining or capSweep.remaining == 0 then
+            -- If a density-first sweep made no progress, allow sparse buckets on the next sweep.
+            capSweep.relaxed = capSweep.removed == false and not capSweep.relaxed
+            capSweep.remaining, capSweep.removed = bucketCount, false
+        end
+        if capSweep.index > bucketCount then capSweep.index = 1 end
+        local bucket = occupiedBuckets[capSweep.index]
+        capSweep.index, capSweep.remaining = capSweep.index+1, capSweep.remaining-1
+        if capSweep.relaxed or bucket.count > math.floor(limit/bucketCount) then
+            if bucket.cursor > bucket.count then bucket.cursor = 1 end
+            local entry = bucket.members[bucket.cursor]
+            bucket.cursor = bucket.cursor + 1
+            local _, square = observe(entry)
+            if square and entry.bucket == bucket then
+                local result = tryRemove(cell,entry.zombie,square,players,started,C.BudgetMs)
+                if result == nil then return end
+                if result then
+                    clearPosition(entry)
+                    capSweep.removed = true
+                    removed, globalDespawned = removed+1, globalDespawned+1
+                    engineSize = list:size()
+                end
+            end
+        end
+    end
+end
+
+function Observer.Tick(cell, job, tryRemove)
+    local limit = loadedCap()
+    if (not C.Enabled and limit == 0) or not cell then
         if pending then reset(); pending = nil end
         return
     end
     if not pending then reset() end
     local list = cell:getZombieList()
     engineSize = list:size()
+    if capSweep.limit ~= limit or (capSweep.remaining and engineSize <= limit) then
+        capSweep = {index=1,limit=limit}
+    end
     local started = getTimestampMs()
+    local lanes = tryRemove and limit > 0 and engineSize > limit and 5 or 4
     -- Rotate the first lane so a busy lane cannot always take the time slice.
-    for offset = 0, 3 do
-        local index = (lane+offset-1)%4+1
-        local input = index == 3 and list or job
-        for _ = 1, C[limits[index]] do
-            if getTimestampMs()-started >= C.BudgetMs then break end
-            if not workers[index](input) then break end
+    for offset = 0, lanes-1 do
+        local index = (lane+offset-1)%lanes+1
+        if index == 5 then
+            enforceCap(cell,list,limit,started,tryRemove)
+        else
+            local input = index == 3 and list or job
+            for _ = 1, C[limits[index]] do
+                if getTimestampMs()-started >= C.BudgetMs then break end
+                if not workers[index](input) then break end
+            end
         end
     end
-    lane = lane%4+1
+    lane = lane%lanes+1
 end
 
 function Observer.GetStatus()
     if not Observer.Enabled() or not pending then return nil end
     return {tracked=tracked, observed=observed, buckets=bucketCount, pending=pendingCount,
-        droppedDiscoveries=dropped, engineListSize=engineSize, passes=passes, lastPassMs=passMs}
+        droppedDiscoveries=dropped, engineListSize=engineSize, passes=passes, lastPassMs=passMs,
+        loadedCap=loadedCap(), globalDespawned=globalDespawned}
 end
 
 function Observer.GetComparison(job)
     local result = job.observerResult
-    if not Observer.Enabled() or not result or result.session ~= session then return nil end
+    if not C.Enabled or not result or result.session ~= session then return nil end
     return {registryObserved=result.registryObserved, censusObserved=result.censusObserved,
         loadedTiles=result.loadedTiles, loadedTarget=result.loadedTarget, censusReady=result.censusReady,
         durationMs=result.finishedAt-result.startedAt, ageMs=getTimestampMs()-result.finishedAt,
